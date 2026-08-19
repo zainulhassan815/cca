@@ -1,0 +1,226 @@
+#!/bin/sh
+# cca — run Claude Code under named account profiles.
+# Each profile is its own CLAUDE_CONFIG_DIR, so each holds its own login.
+# https://github.com/zainulhassan815/cca
+set -e
+VERSION=0.1.0
+root="${CCA_HOME:-$HOME/.claude-profiles}"
+default_cfg="${CLAUDE_DEFAULT_CONFIG:-$HOME/.claude}"
+
+die() { echo "cca: $1" >&2; exit "${2:-1}"; }
+
+acct() {  # account email recorded in a profile dir, or "-"
+  python3 - "$1" <<'PY' 2>/dev/null || echo "-"
+import json,sys,pathlib
+for f in pathlib.Path(sys.argv[1]).glob("*.json"):
+    try: d=json.loads(f.read_text())
+    except Exception: continue
+    a=d.get("oauthAccount")
+    if a and a.get("emailAddress"): print(a["emailAddress"]); break
+else: print("-")
+PY
+}
+
+slug() { printf '%s' "$1" | sed 's/[\/.]/-/g'; }        # /a/b.c -> -a-b-c
+sessions() { find -L "$1" -name '*.jsonl' 2>/dev/null | wc -l | tr -d ' '; }
+profiles() { [ -d "$root" ] || return 0; for d in "$root"/*/; do
+  [ -d "$d" ] && [ "$(basename "$d")" != "_shared" ] && basename "$d"; done; }
+
+check_links() {  # $1=profile dir — entries in .cca-shared must still be live symlinks
+  m="$1/.cca-shared"; [ -f "$m" ] || return 0
+  bad=""
+  while IFS= read -r e; do
+    [ -n "$e" ] || continue
+    if   [ ! -L "$1/$e" ]; then bad="$bad\n  $e — no longer a symlink; this profile has diverged"
+    elif [ ! -e "$1/$e" ]; then bad="$bad\n  $e — dangling symlink"; fi
+  done < "$m"
+  [ -z "$bad" ] || { printf 'shared layout broken in %s:%b\n' "$(basename "$1")" "$bad" >&2; return 1; }
+}
+
+# copy contents (never nested). rsync --update when available: incremental, and it
+# never overwrites a file that is newer at the destination.
+copy_into() {
+  mkdir -p "$2"
+  if command -v rsync >/dev/null 2>&1; then rsync -a --update "$1/" "$2/"
+  else ( cd "$1" && tar cf - . ) | ( cd "$2" && tar xf - ); fi
+}
+
+links_file() { mkdir -p "$root/_shared"; printf '%s' "$root/_shared/links"; }
+
+mark_shared() {  # $1=profile dir  $2=relative entry
+  grep -qxF "$2" "$1/.cca-shared" 2>/dev/null || echo "$2" >> "$1/.cca-shared"
+}
+
+pull_into_shared() {  # $1=real dir  $2=shared target — merge, newest wins, then remove source
+  if [ -d "$2" ]; then copy_into "$1" "$2"; rm -rf "$1"; else mkdir -p "$(dirname "$2")"; mv "$1" "$2"; fi
+}
+
+sync_group() {  # $@ = profile names that share everything
+  for p in "$@"; do
+    d="$root/$p"; [ -d "$d" ] || { echo "  skip (missing): $p" >&2; continue; }
+    mkdir -p "$d/projects"
+    # every project that is still a real directory becomes shared
+    for pd in "$d"/projects/*/; do
+      [ -d "$pd" ] || continue
+      [ -L "${pd%/}" ] && continue
+      s=$(basename "${pd%/}")
+      pull_into_shared "${pd%/}" "$root/_shared/projects/$s"
+    done
+    # static config trees
+    for c in commands skills plugins; do
+      [ -L "$d/$c" ] && continue
+      [ -d "$d/$c" ] && pull_into_shared "$d/$c" "$root/_shared/$c"
+    done
+  done
+  # link every shared project + config tree into every member
+  for p in "$@"; do
+    d="$root/$p"; [ -d "$d" ] || continue
+    for sd in "$root"/_shared/projects/*/; do
+      [ -d "$sd" ] || continue
+      s=$(basename "${sd%/}")
+      rm -rf "$d/projects/$s"; ln -sfn "${sd%/}" "$d/projects/$s"; mark_shared "$d" "projects/$s"
+    done
+    for c in commands skills plugins; do
+      [ -d "$root/_shared/$c" ] || continue
+      rm -rf "$d/$c"; ln -sfn "$root/_shared/$c" "$d/$c"; mark_shared "$d" "$c"
+    done
+  done
+}
+
+resolve() { if a=$(cd "$1" 2>/dev/null && pwd); then slug "$a"; else printf '%s' "$1"; fi; }
+
+case "${1:-ls}" in
+  ls)
+    [ -d "$root" ] || { echo "no profiles yet — cca new <name>"; exit 0; }
+    for p in $(profiles); do
+      printf '%-16s %-30s %s sessions\n' "$p" "$(acct "$root/$p")" "$(sessions "$root/$p")"
+    done ;;
+
+  new)
+    [ -n "$2" ] || die "usage: cca new <profile>" 2
+    [ "$2" = "_shared" ] && die "_shared is reserved"
+    mkdir -p "$root/$2"
+    echo "created $root/$2 — run 'cca $2' and log in with the account you want it to hold" ;;
+
+  rm)
+    [ -n "$2" ] || die "usage: cca rm <profile> [--force]" 2
+    d="$root/$2"; [ -d "$d" ] || die "no such profile: $2" 2
+    n=$(sessions "$d")
+    [ "$n" -gt 0 ] && [ "$3" != "--force" ] && die "$2 holds $n session logs — use --force if you mean it"
+    rm -rf "$d"; echo "removed $2" ;;
+
+  add)  # import session history from the default config dir into a profile
+    [ -n "$3" ] || die "usage: cca add <profile> <dir|slug|--all>" 2
+    d="$root/$2"; [ -d "$d" ] || die "no such profile: $2" 2
+    src="$default_cfg/projects"; [ -d "$src" ] || die "no default config at $src"
+    if [ "$3" = "--all" ]; then list=$(ls -1 "$src"); else list=$(resolve "$3"); fi
+    for s in $list; do
+      [ -d "$src/$s" ] || { echo "  skip (no history): $s" >&2; continue; }
+      copy_into "$src/$s" "$d/projects/$s"
+      echo "$2 <- $s ($(sessions "$d/projects/$s") sessions)"
+    done ;;
+
+  share)  # put one project's history in _shared and link it into several profiles
+    [ -n "$3" ] || die "usage: cca share <dir|slug> <profile> <profile>..." 2
+    s=$(resolve "$2"); shift 2
+    sh="$root/_shared/projects/$s"; mkdir -p "$root/_shared/projects"
+    if [ ! -d "$sh" ]; then
+      for p in "$@"; do
+        if [ -d "$root/$p/projects/$s" ] && [ ! -L "$root/$p/projects/$s" ]; then
+          mv "$root/$p/projects/$s" "$sh"; break
+        fi
+      done
+    fi
+    [ -d "$sh" ] || die "no copy of $s found in any of those profiles — 'cca add' it first"
+    for p in "$@"; do
+      [ -d "$root/$p" ] || die "no such profile: $p" 2
+      rm -rf "$root/$p/projects/$s"; mkdir -p "$root/$p/projects"
+      ln -sfn "$sh" "$root/$p/projects/$s"
+      grep -qxF "projects/$s" "$root/$p/.cca-shared" 2>/dev/null || echo "projects/$s" >> "$root/$p/.cca-shared"
+      echo "$p -> shared $s"
+    done ;;
+
+  link)  # cca link <profile> <profile>... — share everything between them from now on
+    [ -n "$3" ] || die "usage: cca link <profile> <profile>..." 2
+    shift
+    for p in "$@"; do [ -d "$root/$p" ] || die "no such profile: $p" 2; done
+    grep -qxF "$*" "$(links_file)" 2>/dev/null || echo "$*" >> "$(links_file)"
+    sync_group "$@"
+    echo "linked: $*  ($(sessions "$root/$1") sessions shared)" ;;
+
+  sync)  # re-share anything new that appeared in a linked profile
+    f=$(links_file); [ -s "$f" ] || { echo "no linked profiles — cca link <a> <b>"; exit 0; }
+    while IFS= read -r grp; do
+      [ -n "$grp" ] || continue
+      sync_group $grp
+      echo "synced: $grp"
+    done < "$f" ;;
+
+  unlink)
+    [ -n "$2" ] || die "usage: cca unlink <profile>" 2
+    f=$(links_file); [ -f "$f" ] || die "nothing linked"
+    tmp=$(mktemp); awk -v p="$2" '{n="";for(i=1;i<=NF;i++) if($i!=p) n=n (n==""?"":" ") $i; if(n~/ /) print n}' "$f" > "$tmp"
+    mv "$tmp" "$f"
+    echo "unlinked $2 — its symlinks still point at _shared; 'cca detach $2' to make private copies" ;;
+
+  detach)  # replace this profile's symlinks with private copies
+    [ -n "$2" ] || die "usage: cca detach <profile>" 2
+    d="$root/$2"; [ -d "$d" ] || die "no such profile: $2" 2
+    n=0
+    while IFS= read -r e; do
+      [ -n "$e" ] || continue
+      if [ -L "$d/$e" ]; then t=$(readlink "$d/$e"); rm "$d/$e"; copy_into "$t" "$d/$e"; n=$((n+1)); fi
+    done < "$d/.cca-shared" 2>/dev/null || true
+    rm -f "$d/.cca-shared"
+    echo "detached $2 — $n entries are now private copies" ;;
+
+  doctor)
+    rc=0
+    for p in ${2:-$(profiles)}; do
+      if check_links "$root/$p"; then echo "  ok    $p"; else rc=1; fi
+    done
+    exit $rc ;;
+
+  check)
+    t=$(mktemp -d); mkdir -p "$t/p"
+    echo '{"oauthAccount":{"emailAddress":"x@y.z"}}' > "$t/p/.claude.json"
+    [ "$(acct "$t/p")" = "x@y.z" ] || die "account not read from profile"
+    [ "$(acct "$t")" = "-" ] || die "empty dir should report -"
+    [ "$(slug /Users/z/Code/app)" = "-Users-z-Code-app" ] || die "slug"
+    [ "$(slug /Users/z/a/.wt/b)" = "-Users-z-a--wt-b" ] || die "dotted slug"
+    mkdir -p "$t/src/sub" && echo hi > "$t/src/sub/f.jsonl"
+    copy_into "$t/src" "$t/dst"
+    [ -f "$t/dst/sub/f.jsonl" ] || die "copy_into did not copy contents"
+    [ ! -d "$t/dst/src" ] || die "copy_into nested instead of merging"
+    rm -rf "$t"; echo ok ;;
+
+  -v|--version) echo "cca $VERSION" ;;
+  -h|--help|help)
+    cat <<'USAGE'
+cca — run Claude Code under named account profiles
+
+  cca                             list profiles, accounts, session counts
+  cca <profile> [claude args...]  launch Claude Code on that profile
+  cca new <profile>               create one (then log in inside it)
+  cca rm <profile> [--force]      delete one (refuses if it holds sessions)
+  cca add <profile> <dir|slug|--all>   import history from ~/.claude
+  cca link <profile> <profile>...      share everything between profiles
+  cca sync                             re-share anything new in linked profiles
+  cca unlink <profile>                 stop including it in future syncs
+  cca detach <profile>                 turn its shared links into private copies
+  cca share <dir|slug> <profile>...    share a single project instead
+  cca doctor [profile]            verify shared links are intact
+  cca check                       self-test
+
+env: CCA_HOME (default ~/.claude-profiles), CLAUDE_DEFAULT_CONFIG (default ~/.claude)
+USAGE
+    ;;
+
+  *)
+    [ "$1" = "_shared" ] && die "_shared is the shared store, not a profile" 2
+    d="$root/$1"; [ -d "$d" ] || die "no such profile: $1 (try: cca ls)" 2
+    name="$1"; shift
+    check_links "$d" || exit 1
+    echo "claude · profile=$name · account=$(acct "$d")" >&2
+    CLAUDE_CONFIG_DIR="$d" exec claude "$@" ;;
+esac
