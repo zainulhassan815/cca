@@ -31,6 +31,18 @@ chmod +x "$tmp"
 mv "$tmp" "$dir/cca"
 
 say "installed $("$dir/cca" --version) -> $dir/cca"
+
+# cca-dash: the session dashboard.  Optional - a failure here is not fatal.
+dash="${CCA_DASH_URL:-https://raw.githubusercontent.com/$REPO/$REF/cca-dash}"
+tmp2=$(mktemp)
+if curl -fsSL "$dash" -o "$tmp2" 2>/dev/null && head -1 "$tmp2" | grep -q '^#!/usr/bin/env python3'; then
+  chmod +x "$tmp2"
+  if "$tmp2" check >/dev/null 2>&1; then
+    mv "$tmp2" "$dir/cca-dash"
+    say "installed cca-dash -> $dir/cca-dash"
+  fi
+fi
+rm -f "$tmp2"
 case ":$PATH:" in
   *":$dir:"*) ;;
   *) say ""
@@ -39,3 +51,4 @@ case ":$PATH:" in
 esac
 say ""
 say "next:  cca new work  &&  cca work        # then log in inside the profile"
+say "       cca-dash                            # see every session, across accounts"

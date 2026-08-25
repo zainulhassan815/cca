@@ -33,22 +33,24 @@ curl -fsSL https://raw.githubusercontent.com/zainulhassan815/cca/main/install.sh
 less install.sh && sh install.sh
 ```
 
-Or skip the installer entirely; `cca` is a single self-contained script:
+Or skip the installer entirely; both are single self-contained scripts:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/zainulhassan815/cca/main/cca -o ~/.local/bin/cca
-chmod +x ~/.local/bin/cca
+curl -fsSL https://raw.githubusercontent.com/zainulhassan815/cca/main/cca-dash -o ~/.local/bin/cca-dash
+chmod +x ~/.local/bin/cca ~/.local/bin/cca-dash
 ```
 
 The installer picks the first of `~/.local/bin` or `~/bin` already on your `PATH`,
 falling back to `~/.local/bin`; override with `CCA_INSTALL_DIR`. It runs `cca check`
-before installing and refuses if the self-test fails.
+before installing and refuses if the self-test fails. It installs `cca-dash` too, and
+carries on without it if that download or its self-test fails.
 
 Requires `python3` (reads account info from JSON) and `curl`. Uses `rsync` when
 present, `tar` otherwise.
 
-**Update:** re-run the same command. **Uninstall:** `rm $(command -v cca)` — your
-profiles in `~/.claude-profiles` are left alone.
+**Update:** re-run the same command. **Uninstall:** `rm $(command -v cca) $(command -v
+cca-dash)` — your profiles in `~/.claude-profiles` are left alone.
 
 ## Use
 
@@ -96,6 +98,75 @@ memory, separate MCP auth.
 `.claude.json` can't be shared — it carries the account, and sharing it collapses the
 profiles back into one. `history.jsonl` is one append-log across all projects; two
 processes appending concurrently can interleave records, so it stays per profile.
+
+## cca-dash — the session dashboard
+
+Claude Code keeps every session, but gives you no way to see them: which threads are
+still live, which are finished, and — when a long session gets handed off to a fresh
+one — which of the two is the newest. `cca-dash` reads those logs and serves a small
+dashboard on localhost.
+
+```sh
+cca-dash                 # scan, serve, open the browser
+cca-dash --redact        # blank prompts and paths, for screenshots
+cca-dash --json          # the same scan on stdout, build your own view
+cca-dash check           # self-test
+```
+
+**Seeing what a session is**
+
+- **Every account in one list.** All profiles plus plain `~/.claude`. A session shared
+  by `cca link` appears once, tagged with every profile holding it, each account its
+  own colour.
+- **Where you left off**, not what you last typed — the card shows Claude's closing
+  line, which is the part that tells you whether the work is finished.
+- **Peek** at the last few exchanges inline (`p`), so you can judge a thread without
+  opening a terminal for it.
+- **Read the whole transcript** in its own page (`t`) — the conversation, prose only,
+  with code blocks intact and tool calls counted rather than replayed. This is where
+  the handoff you asked Claude to write actually lives; opening it here costs no
+  window and does not touch the session.
+- **Rename** anything (`r`). Claude's auto-title is written early and often ages badly;
+  yours wins, and blanking it restores Claude's.
+- **Weight.** Sessions past ~2.5 MB carry a size chip — a rough proxy for how close
+  they are to a full context window, so you can decide to start fresh before you
+  invest ten minutes in resuming.
+
+**Getting back to work**
+
+- **Resume in one click.** Opens a new terminal window running
+  `cca <profile> --resume <id>` in that session's own directory — the two things that
+  go wrong when you do it by hand. Falls back to copying the command, and warns before
+  opening a second window onto a session that is live right now.
+- **Chains.** Hit *Continues from…* on the newer session, then *This one* on the older.
+  The thread collapses to a single card showing the newest; expanding it lays the
+  whole handoff out as a timeline — newest first, each step numbered, each with the
+  line it ended on and its own Resume / Transcript / Unlink.
+- **Suggested chains.** Claude Code records no link between a session and the one it
+  was handed off from, so `cca-dash` reads the evidence one leaves: same directory, the
+  new session starting just after the old one stopped, and an opening prompt that
+  echoes the old one's subject. It offers the link; you confirm or dismiss it.
+- **Buckets.** Select sessions (checkbox, or `x`) and group them under a name —
+  *Monday morning*, *the payments bug*. A bucket pins to the top with **Resume all**,
+  which opens every session in it, each in its own window at its own directory. A
+  thread lives in one place: its bucket if it has one, the time sections otherwise.
+- **Done**, one at a time or **Archive all** on the whole Older section. Everything
+  destructive offers an Undo.
+
+**Finding things**
+
+- **Search** titles, prompts and replies across all accounts, plus `is:live`,
+  `is:done`, `is:linked`, `project:name`, `@profile`. A search always opens the
+  sections holding its results.
+- **Keyboard.** `j`/`k` move, `↵` resume, `p` peek, `r` rename, `l` link, `x` select,
+  `t` transcript, `d` done, `e` expand, `u` undo, `/` search, `esc` clear.
+
+It works without `cca` — a plain `~/.claude` install gets everything but the profile
+grouping.
+
+It binds `127.0.0.1` only, and never writes to Claude Code's files. The one file it
+writes is its own `dashboard.json`: your buckets, the chains you drew, the titles you
+wrote, and what you marked done.
 
 ## Extras
 

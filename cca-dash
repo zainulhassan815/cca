@@ -1,0 +1,1480 @@
+#!/usr/bin/env python3
+"""cca-dash - a local dashboard for Claude Code sessions across cca profiles.
+
+Reads Claude Code's own session logs (read-only) and serves a small dashboard
+on localhost.  Nothing leaves the machine; the only file written is its own
+state file: your buckets, the chains you drew, your own titles, what is done.
+
+    cca-dash                 open the dashboard
+    cca-dash --json          dump the scan to stdout
+    cca-dash --redact        blank prompts and paths (screenshots/demos)
+"""
+
+import http.server, json, os, re, shlex, socket, subprocess, sys, threading, time, webbrowser
+from pathlib import Path
+
+HOME = Path.home()
+CCA_HOME = Path(os.environ.get("CCA_HOME", HOME / ".claude-profiles"))
+DEFAULT_CONFIG = Path(os.environ.get("CLAUDE_DEFAULT_CONFIG", HOME / ".claude"))
+STATE = CCA_HOME / "dashboard.json" if CCA_HOME.is_dir() else DEFAULT_CONFIG / "dashboard.json"
+CACHE = STATE.with_name(".dashboard-cache.json")
+WINDOWS = (256 * 1024, 2 * 1024 * 1024, 16 * 1024 * 1024, 1 << 40)
+SCHEMA = 5          # bump when parse() gains a field, to invalidate the cache
+REDACT = False
+
+# ---------------------------------------------------------------- state ----
+
+def load(path, default):
+    try:
+        return json.loads(path.read_text())
+    except Exception:
+        return default
+
+def save(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data))
+    tmp.replace(path)
+
+def state():
+    s = load(STATE, {})
+    s.setdefault("parent", {})   # child session id -> parent session id
+    s.setdefault("done", {})     # chain root id -> True
+    s.setdefault("buckets", {})  # bucket id -> {name, ids:[session id, ...]}
+    s.setdefault("titles", {})   # session id -> a title you wrote yourself
+    s.setdefault("dismissed", [])  # "child:parent" suggestions you said no to
+    return s
+
+def split_buckets(groups, s):
+    """Pull the threads that belong to a bucket out of the main list.
+
+    A thread lives in exactly one place: its bucket if it has one, the time
+    sections otherwise.  Membership is by session id, so a thread stays in its
+    bucket after you link another session onto it."""
+    claimed, out = set(), []
+    for bid, b in s["buckets"].items():
+        ids = set(b.get("ids", []))
+        mine = [g for g in groups if g["root"] not in claimed
+                and any(x["id"] in ids for x in [g["head"]] + g["trail"])]
+        claimed.update(g["root"] for g in mine)
+        out.append({"id": bid, "name": b.get("name", "Bucket"), "groups": mine})
+    return out, [g for g in groups if g["root"] not in claimed]
+
+# --------------------------------------------------------------- parsing ---
+
+def parse(path, st):
+    """Pull the interesting fields out of one .jsonl.
+
+    Session logs run to tens of megabytes.  The head window gives the opening
+    prompt and start time; the tail window (grown until it yields a prompt)
+    gives everything about where the session got to."""
+    info = {"ai": None, "custom": None, "cwd": None, "branch": None, "version": None,
+            "account": None, "prompt": None, "first": None, "reply": None, "reply_long": None,
+            "t0": None, "msgs": 0}
+    with open(path, "rb") as fh:
+        _window(fh, st.st_size, WINDOWS[0], info, head=True)
+        for window in WINDOWS:
+            if _window(fh, st.st_size, window, info) or st.st_size <= window:
+                break
+    return info
+
+# Lines are compact JSON, so a substring test is a cheap way to skip the ~95%
+# of a session log that is tool output we do not want to parse.
+WANT = ('"type":"ai-title"', '"type":"custom-title"', '"cwd":', '"type":"assistant"')
+
+def _window(fh, size, window, info, head=False):
+    """Parse one window into info.  Returns True once a human prompt was seen."""
+    fh.seek(0 if head else max(0, size - window))
+    if head:
+        raw = fh.read(min(window, size))
+    else:
+        if size > window:
+            fh.readline()               # drop the partial first line
+        raw = fh.read()
+    got = False
+    for line in raw.decode("utf-8", "replace").splitlines():
+        if not line.startswith("{") or not any(w in line for w in WANT):
+            continue
+        try:
+            o = json.loads(line)
+        except Exception:
+            continue
+        if o.get("isSidechain"):
+            continue                    # subagent chatter, not the conversation
+        t = o.get("type")
+        if t == "ai-title":
+            info["ai"] = o.get("aiTitle")
+        elif t == "custom-title":
+            info["custom"] = o.get("customTitle")
+        elif t == "user":
+            c = o.get("message", {}).get("content")
+            if isinstance(c, str) and o.get("origin", {}).get("kind") == "human":
+                got = True
+                info["msgs"] += 1
+                if head and info["first"] is None:
+                    info["first"] = c.strip()
+                if not head:
+                    info["prompt"] = c.strip()
+        elif t == "assistant" and not head:
+            text = _text(o.get("message", {}).get("content"))
+            if text:
+                info["reply"] = text
+                if len(text) >= 60:
+                    info["reply_long"] = text   # skip "Now let me check:" filler
+        if head and info["t0"] is None and o.get("timestamp"):
+            info["t0"] = o["timestamp"]
+        for k, dst in (("cwd", "cwd"), ("gitBranch", "branch"),
+                       ("version", "version"), ("ownerAccountUuid", "account")):
+            v = o.get(k)
+            if v:
+                info[dst] = v
+    return got
+
+def flat(text):
+    """One readable line out of markdown: no fences, bold marks, or link URLs.
+
+    Deliberately leaves `#` mid-word alone - an issue reference like "repo#737"
+    is often the most identifying thing in a title."""
+    if not text:
+        return ""
+    t = re.sub(r"```[\s\S]*?```", " ", text)
+    t = re.sub(r"\[([^\]]{1,90})\]\([^)]{1,400}\)", r"\1", t)
+    t = t.replace("**", "").replace("__", "").replace("`", "")
+    t = re.sub(r"(?m)^\s*[-*_=]{3,}\s*$", " ", t)          # horizontal rules
+    t = re.sub(r"\*([^*\n]{1,200})\*", r"\1", t)           # *emphasis*
+    t = re.sub(r"(?m)^\s{0,3}#{1,6}\s+", "", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+def _text(content):
+    """The prose out of an assistant message, ignoring tool calls and thinking."""
+    if isinstance(content, str):
+        return content.strip()
+    if not isinstance(content, list):
+        return None
+    out = [b.get("text", "") for b in content
+           if isinstance(b, dict) and b.get("type") == "text"]
+    return " ".join(t.strip() for t in out if t.strip()) or None
+
+def cached_parse(path, cache):
+    st = os.stat(path)
+    key = "%s:%d:%d:%d" % (path, st.st_mtime_ns, st.st_size, SCHEMA)
+    hit = cache.get(str(path))
+    if hit and hit.get("key") == key:
+        return hit["info"], st
+    info = parse(path, st)
+    cache[str(path)] = {"key": key, "info": info}
+    return info, st
+
+def peek(path, n=6):
+    """The last few exchanges, so you can judge a session without opening it."""
+    st = os.stat(path)
+    out = []
+    with open(path, "rb") as fh:
+        fh.seek(max(0, st.st_size - 4 * 1024 * 1024))
+        if st.st_size > 4 * 1024 * 1024:
+            fh.readline()
+        for line in fh.read().decode("utf-8", "replace").splitlines():
+            if not line.startswith("{") or '"cwd":' not in line:
+                continue
+            try:
+                o = json.loads(line)
+            except Exception:
+                continue
+            if o.get("isSidechain"):
+                continue
+            if o.get("type") == "user":
+                c = o.get("message", {}).get("content")
+                if isinstance(c, str) and o.get("origin", {}).get("kind") == "human":
+                    out.append({"role": "you", "text": flat(c)[:900]})
+            elif o.get("type") == "assistant":
+                text = flat(_text(o.get("message", {}).get("content")))
+                # one entry per message, and skip the one-line links between
+                # tool calls - stitching them together reads as a run-on
+                if len(text) >= 60:
+                    # one entry per turn: a turn's later message supersedes its
+                    # earlier ones, so the run reads as you / claude / you
+                    if out and out[-1]["role"] == "claude":
+                        out[-1]["text"] = text[:900]
+                    else:
+                        out.append({"role": "claude", "text": text[:900]})
+    return out[-n:]
+
+def transcript(path, cap=800):
+    """The whole conversation, prose only, in order.
+
+    Keeps the original text (newlines, code fences) - unlike peek(), which
+    flattens for a one-line preview.  Tool calls are counted, not rendered:
+    this is for reading what was decided, not replaying what was run."""
+    st = os.stat(path)
+    out, tools, cut = [], 0, False
+    with open(path, "rb") as fh:
+        raw = fh.read().decode("utf-8", "replace")
+    for line in raw.splitlines():
+        if not line.startswith("{") or '"cwd":' not in line:
+            continue
+        try:
+            o = json.loads(line)
+        except Exception:
+            continue
+        if o.get("isSidechain"):
+            continue
+        role, text = None, None
+        if o.get("type") == "user":
+            c = o.get("message", {}).get("content")
+            if isinstance(c, str) and o.get("origin", {}).get("kind") == "human":
+                role, text = "you", c.strip()
+        elif o.get("type") == "assistant":
+            content = o.get("message", {}).get("content")
+            if isinstance(content, list):
+                tools += sum(1 for b in content
+                             if isinstance(b, dict) and b.get("type") == "tool_use")
+            text = _text(content)
+            role = "claude" if text else None
+        if not role or not text:
+            continue
+        if role == "claude" and out and out[-1]["role"] == "claude":
+            out[-1]["text"] += "\n\n" + text     # one turn, several messages
+            out[-1]["tools"] = tools
+        else:
+            out.append({"role": role, "text": text, "tools": tools,
+                        "ts": o.get("timestamp") or ""})
+            tools = 0
+    if len(out) > cap:
+        out, cut = out[-cap:], True
+    return {"messages": out, "truncated": cut, "mb": round(st.st_size / 1e6, 1)}
+
+# --------------------------------------------------------------- scanning --
+
+def roots():
+    """(label, projects_dir) for every place Claude Code keeps sessions."""
+    out = []
+    if CCA_HOME.is_dir():
+        for p in sorted(CCA_HOME.iterdir()):
+            if p.name[:1] in ("_", "."):
+                continue
+            if (p / "projects").is_dir():
+                out.append((p.name, p / "projects"))
+    if (DEFAULT_CONFIG / "projects").is_dir():
+        out.append(("default", DEFAULT_CONFIG / "projects"))
+    return out
+
+def profile_names(sessions):
+    """Only profiles that actually own something, in scan order."""
+    seen = {p for s in sessions.values() for p in s["profiles"]}
+    return [label for label, _ in roots() if label in seen]
+
+def stamp(ts):
+    """ISO timestamp -> epoch seconds, or None."""
+    if not ts:
+        return None
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+def scan():
+    """One entry per session id.
+
+    Keyed by session id, not by path: `cca add` copies history out of
+    ~/.claude, and `cca link` symlinks a project into several profiles, so one
+    session routinely exists as several files.  Every profile holding a copy is
+    collected, and the newest copy wins for the content."""
+    cache = load(CACHE, {})
+    sessions, live = {}, set()
+    now = time.time()
+    for label, projects in roots():
+        for f in projects.glob("*/*.jsonl"):
+            sid = f.stem
+            try:
+                real = f.resolve()
+                info, st = cached_parse(real, cache)
+            except OSError:
+                continue
+            live.add(str(real))
+            if st.st_size < 200:            # an empty shell, never actually used
+                continue
+            prev = sessions.get(sid)
+            if prev and prev["mtime"] >= st.st_mtime:
+                if label not in prev["profiles"]:
+                    prev["profiles"].append(label)
+                    prev["profiles"].sort()
+                continue
+            if not (info["custom"] or info["ai"] or info["prompt"] or info["first"]):
+                continue                    # abandoned before anything was typed
+            cwd = info["cwd"] or ""
+            opening = info["first"] or info["prompt"] or ""
+            title = info["custom"] or info["ai"]
+            if not title:
+                title = flat(opening)[:70]
+            t0 = stamp(info.get("t0"))
+            sessions[sid] = {
+                "id": sid,
+                "title": title or sid[:8],
+                "titled": bool(info["custom"] or info["ai"]),
+                "renamed": False,
+                "profiles": sorted(set((prev or {}).get("profiles", [])) | {label}),
+                "account": (info["account"] or "")[:8],
+                "cwd": cwd,
+                "project": Path(cwd).name if cwd else "",
+                "branch": info["branch"] or "",
+                "version": info["version"] or "",
+                "prompt": flat(info["prompt"])[:240],
+                "first": flat(opening)[:240],
+                "reply": flat(info.get("reply_long") or info["reply"])[:260],
+                "mb": round(st.st_size / 1e6, 1),
+                "mtime": st.st_mtime,
+                "age": now - st.st_mtime,
+                "t0": t0,
+                "span": (st.st_mtime - t0) if t0 and st.st_mtime > t0 else 0,
+                "path": str(real),
+            }
+    for sess in sessions.values():
+        if len(sess["profiles"]) > 1 and "default" in sess["profiles"]:
+            sess["profiles"].remove("default")   # just the import source, not a home
+    save(CACHE, {k: v for k, v in cache.items() if k in live})
+    return sessions
+
+# ---------------------------------------------------------------- chains ---
+
+def chains(sessions, s):
+    parent = {c: p for c, p in s["parent"].items() if c in sessions and p in sessions}
+
+    def root_of(sid):
+        seen = {sid}
+        while parent.get(sid) and parent[sid] not in seen:
+            sid = parent[sid]
+            seen.add(sid)
+        return sid
+
+    groups = {}
+    for sid in sessions:
+        groups.setdefault(root_of(sid), []).append(sid)
+
+    out = []
+    for root, members in groups.items():
+        members.sort(key=lambda i: sessions[i]["mtime"])
+        head = members[-1]
+        out.append({
+            "root": root,
+            "head": sessions[head],
+            "trail": [sessions[i] for i in members[:-1]],
+            "depth": len(members),
+            "done": bool(s["done"].get(root)),
+            "mtime": sessions[head]["mtime"],
+        })
+    out.sort(key=lambda g: g["mtime"], reverse=True)
+    return out
+
+# ------------------------------------------------------------ suggestions --
+
+STOP = set("""the a an and or but if then this that these those with without from into
+for to of in on at by as is are was were be been being it its it's you your i we our
+they them he she his her not no yes do does did done can could should would will just
+about after before while there here what which who when where how why all any some
+more most other new old first last next now still also only very please then thanks
+session claude code file files line lines run runs fix fixes""".split())
+
+def words(text):
+    return {w for w in re.findall(r"[a-z0-9#_-]{4,}", (text or "").lower()) if w not in STOP}
+
+HANDOFF = re.compile(r"continu|hand ?over|hand-?off|previous session|new session|"
+                     r"picking up|carry on|resuming|as discussed|from the last", re.I)
+
+def suggest(groups, s):
+    """Guess which threads are handoffs of which.
+
+    Claude Code records nothing linking a session to the one it continued, so
+    this reads the evidence a handoff leaves behind: same directory, the new
+    session starting right after the old one stopped, and its opening prompt
+    echoing the old one's subject.  Conservative on purpose - a wrong guess
+    costs more attention than a missing one."""
+    dismissed = set(s.get("dismissed", []))
+    out = {}
+    heads = [(g, g["head"]) for g in groups]
+    for g, b in heads:
+        if b["id"] in s["parent"] or not b["cwd"] or not b.get("t0"):
+            continue
+        bw = words(b["first"]) | words(b["title"])
+        if not bw:
+            continue
+        hint = 1 if HANDOFF.search(b["first"] or "") else 0
+        best = None
+        for h, a in heads:
+            if a["id"] == b["id"] or a["cwd"] != b["cwd"]:
+                continue
+            gap = b["t0"] - a["mtime"]
+            if gap < 0 or gap > 6 * 3600:       # must have stopped, and recently
+                continue
+            score = len(bw & (words(a["title"]) | words(a["prompt"]))) + hint
+            if score >= 2 and (best is None or score > best["score"]):
+                best = {"parent": a["id"], "title": a["title"], "score": score}
+        if best and "%s:%s" % (b["id"], best["parent"]) not in dismissed:
+            out[b["id"]] = best
+    return out
+
+def redact(groups):
+    for i, g in enumerate(groups):
+        for sess in [g["head"]] + g["trail"]:
+            sess["prompt"] = "Lorem ipsum dolor sit amet, consectetur adipiscing elit."
+            sess["cwd"] = "/Users/dev/projects/" + (sess["project"] or "demo")
+            if not sess["titled"]:
+                sess["title"] = "Session " + sess["id"][:8]
+    return groups
+
+# --------------------------------------------------------------- launching -
+
+def resume_cmd(sess, absolute=False):
+    """The command that resumes this session.  `absolute` resolves the binary,
+    because a spawned login shell does not read ~/.zshrc and so may not have
+    ~/bin on PATH."""
+    profiles = [p for p in sess["profiles"] if p != "default"]
+    exe = "cca" if profiles else "claude"
+    if absolute:
+        exe = which(exe) or exe
+    if profiles:
+        return "%s %s --resume %s" % (exe, shlex.quote(profiles[0]), sess["id"])
+    return "%s --resume %s" % (exe, sess["id"])
+
+def launch(sess):
+    """Open a new terminal window running the resume command in the right cwd."""
+    cmd = resume_cmd(sess)
+    cwd = sess["cwd"] or str(HOME)
+    shell = os.environ.get("SHELL", "/bin/sh")
+    # not exec: if the resume fails, the error stays readable in a live shell
+    full = "cd %s && %s; exec %s -l" % (shlex.quote(cwd), resume_cmd(sess, True),
+                                        shlex.quote(shell))
+    apps = ("Ghostty", "iTerm", "Alacritty", "kitty", "WezTerm")
+    if sys.platform == "darwin":
+        for app in apps:
+            if Path("/Applications/%s.app" % app).is_dir():
+                try:
+                    subprocess.Popen(["open", "-na", app, "--args",
+                                      "-e", "/bin/sh", "-lc", full])
+                    return True, cmd
+                except Exception:
+                    break
+        script = 'tell app "Terminal" to do script %s\ntell app "Terminal" to activate' % json.dumps(full)
+        try:
+            subprocess.Popen(["osascript", "-e", script])
+            return True, cmd
+        except Exception:
+            return False, cmd
+    for term in ("ghostty", "gnome-terminal", "konsole", "xterm"):
+        if which(term):
+            args = [term, "-e", "/bin/sh", "-lc", full]
+            if term == "gnome-terminal":
+                args = [term, "--", "/bin/sh", "-lc", full]
+            try:
+                subprocess.Popen(args)
+                return True, cmd
+            except Exception:
+                pass
+    return False, cmd
+
+def which(name):
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        p = os.path.join(d, name)
+        if d and os.access(p, os.X_OK) and not os.path.isdir(p):
+            return p
+    return None
+
+# ----------------------------------------------------------------- server --
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def send(self, code, body, ctype="application/json"):
+        raw = body if isinstance(body, bytes) else body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        if self.path.startswith("/api/transcript"):
+            sid = self.path.partition("id=")[2].partition("&")[0]
+            sess = scan().get(sid)
+            if not sess:
+                self.send(404, "{}")
+                return
+            s = state()
+            try:
+                data = transcript(Path(sess["path"]))
+            except OSError:
+                data = {"messages": [], "truncated": False, "mb": 0}
+            data["session"] = {k: sess[k] for k in
+                               ("id", "title", "project", "cwd", "branch", "profiles",
+                                "age", "mb", "span", "version")}
+            if s["titles"].get(sid):
+                data["session"]["title"] = s["titles"][sid]
+            self.send(200, json.dumps(data))
+        elif self.path.startswith("/s/"):
+            self.send(200, TPAGE, "text/html; charset=utf-8")
+        elif self.path.startswith("/api/peek"):
+            sid = self.path.partition("id=")[2].partition("&")[0]
+            sess = scan().get(sid)
+            if not sess:
+                self.send(404, "{}")
+                return
+            try:
+                msgs = [] if REDACT else peek(Path(sess["path"]))
+            except OSError:
+                msgs = []
+            self.send(200, json.dumps({"messages": msgs}))
+        elif self.path.startswith("/api/data"):
+            sessions = scan()
+            s = state()
+            for sid, t in s["titles"].items():          # your titles win
+                if sid in sessions:
+                    sessions[sid]["title"] = t
+                    sessions[sid]["renamed"] = True
+            gs = chains(sessions, s)
+            if REDACT:
+                gs = redact(gs)
+            buckets, rest = split_buckets(gs, s)
+            self.send(200, json.dumps({"groups": rest, "buckets": buckets,
+                                       "suggest": {} if REDACT else suggest(gs, s),
+                                       "profiles": profile_names(sessions)}))
+        elif self.path == "/":
+            self.send(200, PAGE, "text/html; charset=utf-8")
+        else:
+            self.send(404, "{}")
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(n) or "{}")
+        s = state()
+        if self.path == "/api/link":
+            child, par = body.get("child"), body.get("parent")
+            if not par:
+                s["parent"].pop(child, None)
+            elif child != par and not descends(s["parent"], par, child):
+                s["parent"][child] = par
+            save(STATE, s)
+            self.send(200, "{}")
+        elif self.path == "/api/done":
+            roots = body.get("roots") or [body.get("root")]
+            for root in filter(None, roots):
+                if body.get("done"):
+                    s["done"][root] = True
+                else:
+                    s["done"].pop(root, None)
+            save(STATE, s)
+            self.send(200, json.dumps({"n": len(roots)}))
+        elif self.path == "/api/title":
+            sid, title = body.get("id"), (body.get("title") or "").strip()[:120]
+            if title:
+                s["titles"][sid] = title
+            else:
+                s["titles"].pop(sid, None)   # empty restores Claude's own title
+            save(STATE, s)
+            self.send(200, "{}")
+        elif self.path == "/api/dismiss":
+            key = "%s:%s" % (body.get("child"), body.get("parent"))
+            if key not in s["dismissed"]:
+                s["dismissed"].append(key)
+            save(STATE, s)
+            self.send(200, "{}")
+        elif self.path == "/api/bucket":
+            op, bid = body.get("op"), body.get("id")
+            bs, ids = s["buckets"], [i for i in body.get("ids", []) if i]
+            if op == "create":
+                bid = "b%d" % (1 + max([int(k[1:]) for k in bs if k[1:].isdigit()] or [0]))
+                bs[bid] = {"name": (body.get("name") or "Bucket").strip()[:60], "ids": ids}
+            elif bid in bs:
+                if op == "rename":
+                    bs[bid]["name"] = (body.get("name") or "Bucket").strip()[:60]
+                elif op == "delete":
+                    del bs[bid]
+                elif op == "add":
+                    bs[bid]["ids"] = list(dict.fromkeys(bs[bid]["ids"] + ids))
+                elif op == "remove":
+                    bs[bid]["ids"] = [i for i in bs[bid]["ids"] if i not in ids]
+            save(STATE, s)
+            self.send(200, json.dumps({"id": bid}))
+        elif self.path == "/api/open":
+            sessions = scan()
+            want = body.get("ids") or [body.get("id")]
+            picked = [sessions[i] for i in want if i in sessions]
+            if not picked:
+                self.send(404, "{}")
+                return
+            ok, cmds = True, []
+            for n, sess in enumerate(picked):
+                if n:
+                    time.sleep(0.6)      # let each window settle before the next
+                good, cmd = launch(sess)
+                ok = ok and good
+                cmds.append(cmd)
+            self.send(200, json.dumps({"ok": ok, "n": len(cmds),
+                                       "cmd": cmds[0] if len(cmds) == 1 else "\n".join(cmds)}))
+        else:
+            self.send(404, "{}")
+
+def descends(parent, node, ancestor):
+    """True if `node` is already somewhere below `ancestor` (would make a cycle)."""
+    seen = set()
+    while node in parent and node not in seen:
+        seen.add(node)
+        node = parent[node]
+        if node == ancestor:
+            return True
+    return False
+
+PAGE = r"""<!doctype html>
+<meta charset="utf-8"><title>Claude Sessions</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<style>
+:root{
+  --bg:#f5f4f1; --card:#fff; --fg:#17171a; --dim:#5e5d57; --faint:#8c8a82;
+  --line:#e6e3dc; --sel:#fdfbf8; --accent:#c2410c; --accent-soft:#fdf1ea;
+  --live:#1e8a44; --live-soft:#e8f5ec; --today:#b07d12; --warn:#8a6d1f; --warn-soft:#fbf3df;
+  --sh:0 1px 2px #16161a08, 0 1px 3px #16161a06;
+  --sh-h:0 2px 4px #16161a0a, 0 4px 12px #16161a0d;
+  --sh-pop:0 4px 8px #16161a12, 0 12px 28px #16161a1a;
+}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--fg);
+  font:15px/1.5 ui-sans-serif,-apple-system,"SF Pro Text",system-ui,sans-serif;
+  -webkit-font-smoothing:antialiased}
+.wrap{max-width:940px;margin:0 auto;padding:0 24px}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:6px}
+
+/* ---------- header ---------- */
+header{position:sticky;top:0;z-index:20;background:#f5f4f1f2;backdrop-filter:blur(8px);
+  border-bottom:1px solid var(--line)}
+.hrow{display:flex;gap:14px;align-items:center;height:66px}
+.search{position:relative;flex:1 1 260px;min-width:240px;max-width:460px}
+.search input{width:100%;background:var(--card);color:var(--fg);border:1px solid var(--line);
+  border-radius:10px;padding:9px 34px 9px 34px;font:inherit;font-size:14.5px;outline:none;
+  box-shadow:var(--sh)}
+.search input:focus{border-color:#c9c5bc;box-shadow:0 0 0 3px #c2410c14}
+.search .ic,.search .kbd{position:absolute;top:50%;transform:translateY(-50%);color:var(--faint);
+  pointer-events:none;font-variant-numeric:tabular-nums}
+.search .ic{left:12px;font-size:13px}
+.search .kbd{right:10px;font-size:11.5px;border:1px solid var(--line);border-radius:5px;padding:1px 6px}
+.chips{display:flex;gap:5px;align-items:center;min-width:0;overflow-x:auto;
+  scrollbar-width:none;-ms-overflow-style:none}
+.chips::-webkit-scrollbar{display:none}
+#extra{margin-left:2px;padding-left:12px;border-left:1px solid var(--line);flex:0 0 auto}
+.chip{display:inline-flex;align-items:baseline;gap:5px;background:transparent;
+  border:1px solid transparent;color:var(--dim);border-radius:9px;padding:7px 10px;
+  font:inherit;font-size:13.5px;cursor:pointer;white-space:nowrap;flex:0 0 auto}
+.chip:hover{background:#00000008}
+.chip.on{background:var(--card);border-color:var(--line);color:var(--fg);font-weight:550;box-shadow:var(--sh)}
+.chip .lb{max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chip .n{color:var(--faint);font-size:12.5px;font-variant-numeric:tabular-nums;font-weight:400;flex:0 0 auto}
+
+/* ---------- banner ---------- */
+.banner{position:sticky;top:66px;z-index:19;background:var(--accent);color:#fff;font-size:14px}
+.banner .wrap{display:flex;align-items:center;gap:10px;height:40px}
+.banner b{font-weight:650}
+.banner button{margin-left:auto;background:#ffffff26;border:1px solid #ffffff40;color:inherit;
+  border-radius:7px;padding:4px 11px;font:inherit;font-size:13px;cursor:pointer}
+.banner button:hover{background:#ffffff38}
+
+/* ---------- first-run hint ---------- */
+.hint{background:var(--accent-soft);border:1px solid #f0d7c8;border-radius:14px;
+  padding:15px 17px;margin-top:22px;font-size:14px;color:#7a3410;display:flex;gap:14px}
+.hint b{color:var(--accent)}
+.hint div{flex:1}
+.hint p{margin:5px 0 0}
+.hint button{background:#fff;border:1px solid #f0d7c8;border-radius:8px;padding:5px 11px;
+  font:inherit;font-size:13px;color:var(--accent);cursor:pointer;height:fit-content}
+
+/* ---------- sections ---------- */
+.sec{margin-top:30px}
+.shead{display:flex;align-items:center;gap:9px;padding:0 4px 11px;color:var(--faint);
+  font-size:12px;font-weight:650;letter-spacing:.06em;text-transform:uppercase}
+.shead .cr{font-size:11px;opacity:.7;cursor:pointer;background:none;border:0;color:inherit;padding:0}
+.shead .lbl{cursor:pointer;background:none;border:0;color:inherit;font:inherit;padding:0;
+  letter-spacing:.06em;text-transform:uppercase}
+.shead .n{font-weight:500;letter-spacing:0;font-size:12.5px}
+.shead .ln{flex:1;height:1px;background:var(--line)}
+.shead .act{display:flex;gap:6px;visibility:hidden}
+.sec:hover .shead .act{visibility:visible}
+.shead .act button{background:var(--card);border:1px solid var(--line);border-radius:7px;
+  padding:4px 10px;font:inherit;font-size:12.5px;letter-spacing:0;text-transform:none;
+  color:var(--dim);cursor:pointer;font-weight:500}
+.shead .act button:hover{color:var(--fg);border-color:#cfcbc2}
+.shead .act button.go{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:550}
+.bk .shead{color:var(--accent)}
+.bk .ln{background:#f0d7c8}
+.bname{background:none;border:1px solid transparent;border-radius:6px;padding:1px 5px;margin:-1px 0;
+  font:inherit;font-size:12px;font-weight:650;letter-spacing:.06em;text-transform:uppercase;
+  color:inherit;min-width:40px}
+.bname:hover{border-color:var(--line)}
+.bname:focus{outline:none;background:var(--card);border-color:var(--accent)}
+.bempty{color:var(--faint);font-size:14px;padding:14px 4px 4px}
+
+/* ---------- card ---------- */
+.cards{display:flex;flex-direction:column;gap:10px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:15px 17px;
+  box-shadow:var(--sh);position:relative;transition:box-shadow .12s,border-color .12s}
+.card:hover{box-shadow:var(--sh-h)}
+.card.on{border-color:#d7ac95;box-shadow:0 0 0 3px #c2410c1a,var(--sh-h)}
+.card.origin{border-color:var(--accent);box-shadow:0 0 0 3px #c2410c1f,var(--sh-h)}
+.card.origin .title{color:var(--accent)}
+.card.pick{cursor:pointer}
+.card.pick:hover{border-color:var(--accent);box-shadow:0 0 0 3px #c2410c1f,var(--sh-h)}
+.card.marked{border-color:#e2c3b1}
+.card.done{opacity:.5}
+.top{display:flex;align-items:flex-start;gap:10px}
+.gut{position:relative;flex:0 0 16px;height:20px;margin-top:2px}
+.dot{position:absolute;left:4px;top:6px;width:8px;height:8px;border-radius:50%;background:#c9c6bd;
+  transition:opacity .1s}
+.dot.live{background:var(--live);box-shadow:0 0 0 3px var(--live-soft)}
+.dot.today{background:var(--today)}
+.mark{position:absolute;left:0;top:2px;width:16px;height:16px;padding:0;border-radius:5px;
+  border:1.5px solid #cfcbc2;background:var(--card);cursor:pointer;opacity:0;transition:opacity .1s}
+.card:hover .mark,.mark.on,.mark:focus-visible{opacity:1}
+.card:hover .dot,.card.marked .dot{opacity:0}
+.mark.on{background:var(--accent);border-color:var(--accent)}
+.mark.on:after{content:"";position:absolute;left:4.5px;top:1px;width:4px;height:9px;
+  border:solid #fff;border-width:0 2px 2px 0;transform:rotate(42deg)}
+.title{flex:1;min-width:0;font-size:16px;font-weight:600;letter-spacing:-.012em;line-height:1.35;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tedit{flex:1;min-width:0;font:inherit;font-size:16px;font-weight:600;letter-spacing:-.012em;
+  border:1px solid var(--accent);border-radius:7px;padding:2px 7px;margin:-3px 0;outline:none;
+  background:var(--card);color:var(--fg)}
+.pen{background:none;border:0;padding:0 2px;cursor:pointer;color:var(--faint);font-size:13px;
+  visibility:hidden;flex:0 0 auto;line-height:1.35}
+.card:hover .pen,.pen:focus-visible{visibility:visible}
+.pen:hover{color:var(--fg)}
+.pill{flex:0 0 auto;font-size:12.5px;font-weight:600;border-radius:20px;padding:2px 9px;
+  background:var(--accent-soft);color:var(--accent);border:1px solid #f0d7c8;cursor:pointer;
+  font-family:inherit;margin-top:1px}
+.pill:hover{background:#fae5d8}
+.pill.wt{background:var(--warn-soft);color:var(--warn);border-color:#efe0bd;cursor:help}
+
+.right{position:relative;flex:0 0 156px;height:30px;margin-top:-2px}
+.time{position:absolute;right:2px;top:6px;color:var(--faint);font-size:13.5px;
+  font-variant-numeric:tabular-nums;white-space:nowrap;transition:opacity .1s}
+.time.live{color:var(--live);font-weight:600}
+.acts{position:absolute;right:0;top:0;display:flex;gap:6px;visibility:hidden}
+.card:hover .time,.card.on .time,.card.pickmode .time{opacity:0}
+.card:hover .acts,.card.on .acts,.card.pickmode .acts,.acts:focus-within{visibility:visible}
+button.a{background:var(--card);color:var(--dim);border:1px solid var(--line);border-radius:8px;
+  padding:6px 12px;font:inherit;font-size:13.5px;cursor:pointer;white-space:nowrap}
+button.a:hover{color:var(--fg);border-color:#cfcbc2;background:var(--sel)}
+button.a.go{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:550}
+button.a.go:hover{background:#a8380a;border-color:#a8380a;color:#fff}
+button.a.dots{padding:6px 10px;font-weight:700;line-height:1}
+.tag{font-size:13px;color:var(--accent);font-weight:600;align-self:center;white-space:nowrap}
+
+/* ---------- overflow menu ---------- */
+.menu{position:absolute;right:0;top:36px;z-index:15;background:var(--card);border:1px solid var(--line);
+  border-radius:12px;box-shadow:var(--sh-pop);padding:5px;min-width:212px;text-align:left}
+.menu button{display:block;width:100%;text-align:left;background:none;border:0;border-radius:8px;
+  padding:8px 11px;font:inherit;font-size:14px;color:var(--fg);cursor:pointer;white-space:nowrap}
+.menu button:hover{background:var(--sel)}
+.menu button.warn{color:var(--accent)}
+.menu hr{border:0;border-top:1px solid var(--line);margin:5px 8px}
+
+.meta{display:flex;align-items:center;gap:7px;margin:7px 0 0 26px;font-size:13.5px;color:var(--faint)}
+.badge{border-radius:7px;padding:1px 8px;font-size:12.5px;font-weight:550;white-space:nowrap;
+  border:1px solid}
+.meta .p{color:var(--dim);font-weight:500}
+.meta .sep{color:#c9c6bd}
+.snip{margin:8px 0 0 26px;color:var(--dim);font-size:14px;line-height:1.5;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.snip .who{color:var(--faint);font-weight:600;font-size:12.5px;letter-spacing:.02em}
+
+/* ---------- suggestion ---------- */
+.sug{margin:11px 0 0 26px;background:var(--sel);border:1px dashed #ddd8cd;border-radius:10px;
+  padding:9px 12px;display:flex;gap:10px;align-items:center;font-size:13.5px;color:var(--dim);
+  flex-wrap:wrap}
+.sug b{color:var(--fg);font-weight:600}
+.sug .sp{flex:1}
+.sug button{background:var(--card);border:1px solid var(--line);border-radius:7px;padding:4px 10px;
+  font:inherit;font-size:13px;color:var(--dim);cursor:pointer}
+.sug button.yes{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:550}
+.sug button:hover{border-color:#cfcbc2}
+
+/* ---------- peek + trail ---------- */
+.peek{margin:11px 0 1px 26px;border-left:2px solid var(--line);padding-left:14px;
+  display:flex;flex-direction:column;gap:9px}
+.pk{font-size:13.5px;line-height:1.5}
+.pk .who{color:var(--faint);font-weight:600;font-size:12px;text-transform:uppercase;
+  letter-spacing:.05em;display:block;margin-bottom:1px}
+.pk.you .tx{color:var(--fg)}
+.pk .tx{color:var(--dim);display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;
+  overflow:hidden}
+.chain{margin:13px 0 1px 26px;background:var(--sel);border:1px solid var(--line);
+  border-radius:11px;padding:11px 13px 4px}
+.chead{font-size:11.5px;font-weight:650;letter-spacing:.06em;text-transform:uppercase;
+  color:var(--faint);margin-bottom:2px}
+.nodes{padding-left:22px}
+/* each node draws only the segments it needs, so a lone ancestor gets no line */
+.node{position:relative;padding:9px 0}
+.node:not(:first-child):before,.node:not(:last-child):after{content:"";position:absolute;
+  left:-16px;width:2px;background:var(--line)}
+.node:not(:first-child):before{top:0;height:21px}
+.node:not(:last-child):after{top:21px;bottom:0}
+.ndot{position:absolute;left:-22px;top:14px;width:10px;height:10px;border-radius:50%;
+  background:var(--card);border:2px solid #cfcbc2}
+.node:hover .ndot{border-color:var(--accent)}
+.nrow{display:flex;gap:9px;align-items:baseline}
+.nstep{flex:0 0 auto;font-size:11px;font-weight:600;color:var(--faint);
+  font-variant-numeric:tabular-nums;background:var(--card);border:1px solid var(--line);
+  border-radius:20px;padding:1px 7px;white-space:nowrap}
+.ntitle{flex:1;min-width:0;font-size:14px;font-weight:600;color:var(--fg);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nage{flex:0 0 auto;font-size:12.5px;color:var(--faint);font-variant-numeric:tabular-nums}
+.nsnip{margin-top:3px;font-size:13px;color:var(--faint);line-height:1.45;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.nacts{display:flex;gap:5px;margin-top:7px;visibility:hidden}
+.node:hover .nacts,.nacts:focus-within{visibility:visible}
+.nacts button{background:var(--card);border:1px solid var(--line);border-radius:7px;
+  padding:3px 9px;font:inherit;font-size:12.5px;color:var(--dim);cursor:pointer}
+.nacts button:hover{color:var(--fg);border-color:#cfcbc2}
+.nacts button.go{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:550}
+
+/* ---------- selection bar + toast ---------- */
+.empty{color:var(--faint);text-align:center;padding:90px 0;font-size:15px}
+footer{color:var(--faint);font-size:13px;padding:34px 4px 90px;display:flex;gap:16px;flex-wrap:wrap}
+footer .brand{font-weight:650;color:var(--dim)}
+footer kbd{border:1px solid var(--line);background:var(--card);border-radius:5px;padding:1px 5px;
+  font:inherit;font-size:11.5px;margin-right:3px}
+.selbar{position:fixed;left:50%;bottom:22px;width:max-content;
+  transform:translateX(-50%) translateY(80px);
+  background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:var(--sh-h);
+  padding:11px 14px;display:flex;gap:8px;align-items:center;z-index:30;
+  transition:transform .18s;max-width:calc(100vw - 32px);flex-wrap:wrap}
+.selbar.on{transform:translateX(-50%) translateY(0)}
+.selbar b{font-size:14px;white-space:nowrap}
+.selbar input,.selbar select{background:var(--card);color:var(--fg);border:1px solid var(--line);
+  border-radius:8px;padding:6px 10px;font:inherit;font-size:13.5px;outline:none}
+.selbar input{width:148px}
+.selbar input:focus,.selbar select:focus{border-color:var(--accent)}
+.selbar .div{width:1px;height:22px;background:var(--line)}
+.toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%) translateY(6px);
+  background:var(--fg);color:#fff;padding:10px 14px;border-radius:10px;font-size:14px;
+  opacity:0;transition:all .16s;pointer-events:none;max-width:min(720px,86vw);z-index:40;
+  display:flex;gap:12px;align-items:center;box-shadow:var(--sh-pop)}
+.toast.on{opacity:1;transform:translateX(-50%) translateY(0);pointer-events:auto}
+.toast .msg{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.toast button{background:#ffffff24;border:1px solid #ffffff40;color:#fff;border-radius:7px;
+  padding:4px 11px;font:inherit;font-size:13px;cursor:pointer;flex:0 0 auto}
+.toast button:hover{background:#ffffff38}
+</style>
+
+<header><div class="wrap hrow">
+  <div class="search">
+    <span class="ic">&#9906;</span>
+    <input type="search" id="q" placeholder="Search sessions" autocomplete="off"
+      title="Also: is:live  is:done  is:linked  project:name  @profile">
+    <span class="kbd" id="count">/</span>
+  </div>
+  <div class="chips" id="chips"></div>
+  <div class="chips" id="extra"></div>
+</div></header>
+<div id="banner"></div>
+<main class="wrap" id="list"></main>
+<div class="selbar" id="selbar"></div>
+<footer class="wrap">
+  <span class="brand">cca-dash</span>
+  <span><kbd>j</kbd><kbd>k</kbd>move</span><span><kbd>&#8629;</kbd>resume</span>
+  <span><kbd>p</kbd>peek</span><span><kbd>t</kbd>transcript</span><span><kbd>r</kbd>rename</span><span><kbd>l</kbd>link</span>
+  <span><kbd>x</kbd>select</span><span><kbd>d</kbd>done</span><span><kbd>e</kbd>expand</span>
+  <span><kbd>u</kbd>undo</span><span><kbd>/</kbd>search</span><span><kbd>esc</kbd>clear</span>
+</footer>
+<div class="toast" id="toast"></div>
+
+<script>
+let DATA=[], BK=[], SUG={}, VIEW=[], PROFILES=[];
+let opened=new Set(), shut=new Set(["Older"]), peeks={}, marked=new Set();
+let picking=null, menu=null, editing=null, sel=-1, prof="", showDone=false, hinted=false;
+
+const $=id=>document.getElementById(id);
+const esc=s=>(s||"").replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const ago=s=>s<120?"live":s<3600?Math.round(s/60)+"m ago":s<86400?Math.round(s/3600)+"h ago"
+  :s<604800?Math.round(s/86400)+"d ago":s<2629800?Math.round(s/604800)+"w ago":Math.round(s/2629800)+"mo ago";
+const SECTIONS=[["Live",120],["Today",86400],["This week",604800],["Older",Infinity]];
+const HUES=[205,150,275,32,320,178];
+const hue=n=>{const i=PROFILES.indexOf(n);
+  return HUES[(i>=0?i:[...n].reduce((a,c)=>a+c.charCodeAt(0),0))%HUES.length]};
+
+/* ---------------- persisted preferences ---------------- */
+const PREF="cca-dash.v1";
+function savePrefs(){try{localStorage.setItem(PREF,JSON.stringify(
+  {shut:[...shut],opened:[...opened],prof,showDone,hinted}))}catch(e){}}
+function loadPrefs(){try{
+  const p=JSON.parse(localStorage.getItem(PREF)||"{}");
+  if(p.shut)shut=new Set(p.shut);
+  if(p.opened)opened=new Set(p.opened);
+  prof=p.prof||""; showDone=!!p.showDone; hinted=!!p.hinted;
+}catch(e){}}
+
+/* ---------------- toast, with an undo ---------------- */
+let undo=null;
+function toast(msg,fn){
+  const t=$("toast"); undo=fn||null;
+  t.innerHTML=`<span class="msg">${esc(msg)}</span>`+(fn?`<button onclick="doUndo()">Undo</button>`:"");
+  t.classList.add("on");
+  clearTimeout(t._x); t._x=setTimeout(()=>{t.classList.remove("on");undo=null},fn?7000:2600);
+}
+function doUndo(){const f=undo;undo=null;$("toast").classList.remove("on");if(f)f()}
+const api=(p,b)=>fetch(p,{method:"POST",body:JSON.stringify(b)}).then(r=>r.json());
+
+/* ---------------- loading ---------------- */
+function busy(){
+  const a=document.activeElement;
+  return picking||menu||editing||(a&&a.matches&&a.matches("input,select,textarea"));
+}
+async function load(force){
+  if(!force&&busy())return;                 // never yank the page out from under you
+  const d=await(await fetch("/api/data")).json();
+  DATA=d.groups; BK=d.buckets||[]; SUG=d.suggest||{}; PROFILES=d.profiles;
+  render();
+}
+
+/* ---------------- search, with filters ---------------- */
+function parseQuery(){
+  const raw=$("q").value.trim().toLowerCase();
+  const f={live:0,done:0,linked:0,proj:[],who:[],text:[]};
+  for(const w of raw.split(/\s+/).filter(Boolean)){
+    if(w==="is:live")f.live=1;
+    else if(w==="is:done")f.done=1;
+    else if(w==="is:linked")f.linked=1;
+    else if(w.startsWith("project:"))f.proj.push(w.slice(8));
+    else if(w.startsWith("@"))f.who.push(w.slice(1));
+    else f.text.push(w);
+  }
+  f.any=raw.length>0;
+  return f;
+}
+function match(g,f){
+  const all=[g.head,...g.trail];
+  if(prof&&!all.some(s=>s.profiles.includes(prof)))return false;
+  if(f.live&&g.head.age>=120)return false;
+  if(f.done&&!g.done)return false;
+  if(f.linked&&g.depth<2)return false;
+  if(f.proj.length&&!f.proj.some(p=>all.some(s=>s.project.toLowerCase().includes(p))))return false;
+  if(f.who.length&&!f.who.some(w=>all.some(s=>s.profiles.some(p=>p.toLowerCase().includes(w)))))return false;
+  return f.text.every(w=>all.some(s=>
+    (s.title+" "+s.prompt+" "+s.reply+" "+s.project+" "+s.branch+" "+s.profiles.join(" "))
+      .toLowerCase().includes(w)));
+}
+
+/* ---------------- render ---------------- */
+function render(){
+  const f=parseQuery();
+  const gs=DATA.filter(g=>(showDone||f.done||!g.done)&&match(g,f));
+  $("count").textContent=f.any?gs.length:"/";
+
+  const ALL=DATA.concat(BK.flatMap(b=>b.groups));
+  const shown=ALL.filter(g=>showDone||!g.done);
+  const n=p=>shown.filter(g=>[g.head,...g.trail].some(s=>s.profiles.includes(p))).length;
+  $("chips").innerHTML=[["","All",shown.length]].concat(PROFILES.map(p=>[p,p,n(p)])).map(([v,l,c])=>
+    `<button class="chip ${prof===v?"on":""}" onclick="setProf('${v}')" title="${esc(l)}"
+      ><span class="lb">${esc(l)}</span><span class="n">${c}</span></button>`).join("");
+  $("extra").innerHTML=`<button class="chip ${showDone?"on":""}" onclick="toggleDone()"
+    title="Show threads you marked done">Done</button>`;
+
+  const from=picking&&ALL.find(g=>[g.head,...g.trail].some(s=>s.id===picking));
+  $("banner").innerHTML=picking?`<div class="banner"><div class="wrap">
+    Which session did <b>${esc(from?from.head.title:"this")}</b> continue from? Pick the earlier one.
+    <button onclick="cancelPick()">Cancel &middot; esc</button></div></div>`:"";
+
+  const filtering=f.any||!!prof;
+  const folded=n=>!filtering&&shut.has(n);   // a search always shows its results
+  const buckets=BK.map(b=>({...b,part:b.groups.filter(g=>(showDone||!g.done)&&match(g,f))}))
+                  .filter(b=>b.part.length||!filtering);
+  let cut=0;
+  const times=SECTIONS.map(([name,limit])=>{
+    const part=gs.filter(g=>g.head.age>=cut&&g.head.age<limit); cut=limit;
+    return {name,part,hidden:folded(name)};
+  }).filter(b=>b.part.length);
+
+  VIEW=buckets.filter(b=>!folded("b:"+b.id)).flatMap(b=>b.part)
+       .concat(times.filter(b=>!b.hidden).flatMap(b=>b.part));
+
+  const hint=(!hinted&&!BK.length&&!DATA.some(g=>g.depth>1))?`<div class="hint"><div>
+      <b>Two things that are not obvious.</b>
+      <p>Hover a card for <b>Continues from&hellip;</b> to chain a handoff onto the session it
+      came from &mdash; Claude Code records no link between them, so you draw it once.
+      Tick the checkbox on a few cards to group them into a <b>bucket</b> you can resume
+      all at once tomorrow.</p></div>
+      <button onclick="dismissHint()">Got it</button></div>`:"";
+
+  if(!buckets.length&&!times.length){
+    $("list").innerHTML=hint+'<div class="empty">Nothing matches.</div>';VIEW=[];selbar();return}
+
+  let i=-1;
+  $("list").innerHTML=hint
+    + buckets.map(b=>{
+      const h=folded("b:"+b.id);
+      return `<section class="sec bk"><div class="shead">
+          <button class="cr" onclick="fold('b:${b.id}')" aria-label="Fold">${h?"&#9654;":"&#9660;"}</button>
+          <input class="bname" value="${esc(b.name)}" spellcheck="false" aria-label="Bucket name"
+            style="width:calc(${(Math.max(5,b.name.length)*0.82).toFixed(2)}em + 1.5em)"
+            onchange="renameBucket('${b.id}',this.value)" onkeydown="if(event.key==='Enter')this.blur()">
+          <span class="n">${b.part.length}</span><span class="ln"></span>
+          <span class="act">
+            ${b.part.length?`<button class="go" onclick="resume(${ids(b.part)})"
+              >Resume all ${b.part.length}</button>`:""}
+            <button onclick="delBucket('${b.id}','${esc(b.name)}')">Delete</button>
+          </span></div>
+        ${h?"":b.part.length?`<div class="cards">${b.part.map(g=>card(g,++i,b.id)).join("")}</div>`
+            :`<div class="bempty">Empty &mdash; select sessions below and add them here.</div>`}
+      </section>`}).join("")
+    + times.map(b=>`<section class="sec"><div class="shead">
+          <button class="cr" onclick="fold('${b.name}')" aria-label="Fold">${b.hidden?"&#9654;":"&#9660;"}</button>
+          <button class="lbl" onclick="fold('${b.name}')">${b.name}</button>
+          <span class="n">${b.part.length}</span><span class="ln"></span>
+          <span class="act">${b.name==="Older"&&!b.hidden
+            ?`<button onclick="archiveAll(${ids(b.part,"root")})">Archive all ${b.part.length}</button>`:""}
+          </span></div>
+        ${b.hidden?"":`<div class="cards">${b.part.map(g=>card(g,++i)).join("")}</div>`}
+      </section>`).join("");
+  if(sel>=VIEW.length)sel=VIEW.length-1;
+  paint(); selbar();
+}
+const ids=(part,k)=>JSON.stringify(part.map(g=>k?g[k]:g.head.id)).replace(/"/g,"&quot;");
+
+function card(g,i,bucket){
+  const s=g.head, pick=picking&&picking!==s.id, sg=SUG[s.id];
+  const dot=s.age<120?"live":s.age<86400?"today":"";
+  const who=s.profiles.filter(p=>p!=="default")[0]||"default";
+  const H=hue(who);
+  const meta=[`<span class="badge" style="background:hsl(${H} 55% 96%);border-color:hsl(${H} 40% 87%);
+    color:hsl(${H} 45% 32%)">${esc(who)}</span>`];
+  if(s.project)meta.push(`<span class="p">${esc(s.project)}</span>`);
+  if(s.branch&&s.branch!=="HEAD")meta.push(`<span class="sep">&middot;</span><span>${esc(s.branch)}</span>`);
+
+  const shownChain=opened.has(g.root);
+  const chain=g.depth>1?`<button class="pill" onclick="event.stopPropagation();fold2('${g.root}')"
+     title="${shownChain?"Hide":"Show"} all ${g.depth} sessions in this thread"
+     >${shownChain?"&#9652;":"&#9662;"} ${g.depth} linked</button>`:"";
+  const heavy=s.mb>=2.5?`<span class="pill wt"
+     title="Large session (${s.mb} MB${s.span>3600?", "+Math.round(s.span/3600)+"h of work":""}) — likely close to a full context window. Consider starting fresh.">${s.mb} MB</span>`:"";
+
+  const line=s.reply?`<span class="who">CLAUDE &middot;</span> ${esc(s.reply)}`
+            :s.prompt?`<span class="who">YOU &middot;</span> ${esc(s.prompt)}`:"";
+  const snip=line?`<div class="snip">${line}</div>`:"";
+
+  const sug=(sg&&!picking)?`<div class="sug">Looks like this continues
+      <b>${esc(sg.title)}</b><span class="sp"></span>
+      <button class="yes" onclick="event.stopPropagation();link('${s.id}','${sg.parent}')">Link them</button>
+      <button onclick="event.stopPropagation();dismiss('${s.id}','${sg.parent}')">Not this</button>
+    </div>`:"";
+
+  const pk=peeks[s.id];
+  const peekBox=pk?`<div class="peek">${pk.length?pk.map(m=>
+      `<div class="pk ${m.role==="you"?"you":""}"><span class="who">${m.role}</span>
+        <span class="tx">${esc(m.text)}</span></div>`).join("")
+      :`<div class="pk"><span class="tx">Nothing to show.</span></div>`}</div>`:"";
+
+  const trail=(g.depth>1&&opened.has(g.root))?`<div class="chain">
+    <div class="chead">Earlier in this thread</div>
+    <div class="nodes">${g.trail.slice().reverse().map((t,k)=>{
+      const step=g.depth-1-k, line=t.reply||t.prompt||"";
+      return `<div class="node"><span class="ndot"></span>
+        <div class="nrow"><span class="nstep">${step} of ${g.depth}</span>
+          <span class="ntitle">${esc(t.title)}</span>
+          <span class="nage">${ago(t.age)}</span></div>
+        ${line?`<div class="nsnip">${esc(line)}</div>`:""}
+        <div class="nacts">
+          <button class="go" onclick="event.stopPropagation();go('${t.id}')">Resume</button>
+          <button onclick="event.stopPropagation();openTranscript('${t.id}')">Transcript</button>
+          <button onclick="event.stopPropagation();link('${t.id}',null)">Unlink</button>
+        </div></div>`}).join("")}</div>
+    </div>`:"";
+
+  const acts = picking
+    ? (picking===s.id
+       ? `<span class="tag">Picking&hellip;</span>
+          <button class="a" onclick="event.stopPropagation();cancelPick()">Cancel</button>`
+       : `<button class="a go" onclick="event.stopPropagation();link(picking,'${s.id}')">This one</button>`)
+    : `<button class="a go" onclick="event.stopPropagation();go('${s.id}')">Resume</button>
+       <button class="a dots" aria-label="More" onclick="toggleMenu(event,'${s.id}')">&middot;&middot;&middot;</button>`;
+
+  const m=menu===s.id?`<div class="menu" onclick="event.stopPropagation()">
+      <button onclick="doPeek('${s.id}')">${pk?"Hide last messages":"Peek at last messages"}</button>
+      <button onclick="openTranscript('${s.id}')">Open full transcript &#8599;</button>
+      <button onclick="startEdit('${s.id}')">Rename&hellip;</button>
+      ${s.renamed?`<button onclick="setTitle('${s.id}','')">Restore Claude's title</button>`:""}
+      <hr>
+      <button onclick="startLink('${s.id}')">Continues from&hellip;</button>
+      ${g.depth>1?`<button onclick="fold2('${g.root}');menu=null;render()">Show the ${g.depth} linked</button>`:""}
+      ${bucket?`<button onclick="removeFrom('${bucket}','${s.id}')">Remove from bucket</button>`:""}
+      <hr>
+      <button class="warn" onclick="done('${g.root}',${!g.done})">${g.done?"Move back to the list":"Mark done"}</button>
+    </div>`:"";
+
+  const titleEl = editing===s.id
+    ? `<input class="tedit" value="${esc(s.title)}" spellcheck="false" onclick="event.stopPropagation()"
+         onkeydown="editKey(event,'${s.id}')" onblur="setTitle('${s.id}',this.value)">`
+    : `<span class="title">${esc(s.title)}</span>
+       <button class="pen" title="Rename" onclick="event.stopPropagation();startEdit('${s.id}')">&#9998;</button>`;
+
+  return `<article class="card ${g.done?"done":""} ${marked.has(s.id)?"marked":""} ${pick?"pick":""}
+      ${picking?"pickmode":""} ${picking===s.id?"origin":""}" data-i="${i}"
+      onclick="${pick?`link(picking,'${s.id}')`:`pickRow(${i})`}">
+    <div class="top">
+      <span class="gut"><span class="dot ${dot}"></span><button class="mark ${marked.has(s.id)?"on":""}"
+        aria-label="Select for a bucket" onclick="event.stopPropagation();toggleMark('${s.id}')"></button></span>
+      ${titleEl}${chain}${heavy}
+      <div class="right">
+        <span class="time ${s.age<120?"live":""}">${ago(s.age)}</span>
+        <span class="acts">${acts}</span>${m}
+      </div>
+    </div>
+    <div class="meta">${meta.join(" ")}</div>
+    ${snip}${sug}${peekBox}${trail}
+  </article>`;
+}
+
+function paint(){
+  document.querySelectorAll(".card").forEach(c=>c.classList.toggle("on",+c.dataset.i===sel));
+  const el=document.querySelector('.card[data-i="'+sel+'"]');
+  if(el)el.scrollIntoView({block:"nearest"});
+  const ed=document.querySelector(".tedit"); if(ed&&document.activeElement!==ed){ed.focus();ed.select()}
+}
+function pickRow(i){if(menu){menu=null;render();return}sel=i;paint()}
+function move(d){if(!VIEW.length)return;sel=Math.max(0,Math.min(VIEW.length-1,sel+d));paint()}
+function cur(){return VIEW[sel]}
+function fold(n){shut.has(n)?shut.delete(n):shut.add(n);savePrefs();render()}
+function fold2(r){opened.has(r)?opened.delete(r):opened.add(r);savePrefs();render()}
+function setProf(p){prof=p;sel=-1;savePrefs();render()}
+function toggleDone(){showDone=!showDone;savePrefs();render()}
+function dismissHint(){hinted=true;savePrefs();render()}
+function toggleMenu(e,id){e.stopPropagation();menu=menu===id?null:id;render()}
+
+/* ---------------- resume ---------------- */
+async function go(id,force){
+  const g=[...DATA,...BK.flatMap(b=>b.groups)].find(x=>[x.head,...x.trail].some(s=>s.id===id));
+  const s=g&&[g.head,...g.trail].find(x=>x.id===id);
+  if(s&&s.age<120&&!force){
+    toast("That session was active seconds ago — resuming opens a second window onto it.",
+          ()=>go(id,true));
+    $("toast").querySelector("button").textContent="Open anyway";
+    return;
+  }
+  resume([id]);
+}
+async function resume(list){
+  if(!list.length)return;
+  toast(list.length>1?"Opening "+list.length+" sessions…":"Opening…");
+  const r=await api("/api/open",{ids:list});
+  if(r.ok)toast(r.n>1?"Opened "+r.n+" windows":"Opening → "+r.cmd);
+  else{navigator.clipboard?.writeText(r.cmd);toast("No terminal found. Copied the command"+(r.n>1?"s":""))}
+}
+
+/* ---------------- peek ---------------- */
+function openTranscript(id){menu=null;window.open("/s/"+encodeURIComponent(id),"_blank")}
+async function doPeek(id){
+  menu=null;
+  if(peeks[id]){delete peeks[id];render();return}
+  peeks[id]=[]; render();
+  const r=await(await fetch("/api/peek?id="+encodeURIComponent(id))).json();
+  peeks[id]=r.messages||[]; render();
+}
+
+/* ---------------- titles ---------------- */
+function startEdit(id){menu=null;editing=id;render()}
+function editKey(e,id){
+  if(e.key==="Enter"){e.target.blur()}
+  if(e.key==="Escape"){editing=null;render()}
+}
+async function setTitle(id,title){
+  const was=editing; editing=null; menu=null;
+  const g=[...DATA,...BK.flatMap(b=>b.groups)].find(x=>x.head.id===id);
+  if(was&&g&&g.head.title===title.trim()){render();return}
+  await api("/api/title",{id,title});
+  await load(true);
+  toast(title.trim()?"Renamed":"Claude's title restored");
+}
+
+/* ---------------- links ---------------- */
+function startLink(id){menu=null;picking=id;sel=-1;render();scrollTo({top:0,behavior:"smooth"})}
+function cancelPick(){picking=null;render()}
+async function link(child,parent){
+  picking=null;
+  await api("/api/link",{child,parent});
+  await load(true);
+  if(!parent){toast("Unlinked");return}
+  const g=[...DATA,...BK.flatMap(b=>b.groups)].find(x=>[x.head,...x.trail].some(s=>s.id===child));
+  if(!g){toast("Could not link those two");return}
+  const all=[g.head,...g.trail], nm=id=>(all.find(s=>s.id===id)||{}).title||"that session";
+  opened.add(g.root); render();
+  toast(nm(child)+"  ← continues from —  "+nm(parent),()=>link(child,null));
+}
+async function dismiss(child,parent){
+  await api("/api/dismiss",{child,parent});
+  await load(true); toast("Suggestion hidden");
+}
+
+/* ---------------- done / archive ---------------- */
+async function done(root,v){
+  menu=null;
+  await api("/api/done",{root,done:v});
+  await load(true);
+  toast(v?"Marked done":"Back in the list",()=>done(root,!v));
+}
+async function archiveAll(roots){
+  await api("/api/done",{roots,done:true});
+  await load(true);
+  toast("Archived "+roots.length+" older threads",async()=>{
+    await api("/api/done",{roots,done:false});await load(true);toast("Restored")});
+}
+
+/* ---------------- selection + buckets ---------------- */
+function toggleMark(id){marked.has(id)?marked.delete(id):marked.add(id);render()}
+function clearMarks(){marked.clear();render()}
+function markedIds(){return [...marked]}
+function selbar(){
+  const bar=$("selbar"), n=marked.size;
+  bar.classList.toggle("on",n>0);
+  if(!n){bar.innerHTML="";return}
+  bar.innerHTML=`<b>${n} selected</b><span class="div"></span>
+    <input id="bname" placeholder="New bucket name" onkeydown="if(event.key==='Enter')makeBucket()">
+    <button class="a go" onclick="makeBucket()">Create</button>
+    ${BK.length?`<span class="div"></span><select id="badd">${
+      BK.map(b=>`<option value="${b.id}">${esc(b.name)}</option>`).join("")}</select>
+      <button class="a" onclick="addToBucket()">Add</button>
+      <button class="a" onclick="removeFromBuckets()">Remove</button>`:""}
+    <span class="div"></span>
+    <button class="a" onclick="resume(markedIds())">Resume ${n}</button>
+    <button class="a" onclick="clearMarks()">Clear</button>`;
+}
+async function makeBucket(){
+  const name=($("bname")?.value||"").trim();
+  if(!name){$("bname")?.focus();toast("Give the bucket a name first");return}
+  await api("/api/bucket",{op:"create",name,ids:markedIds()});
+  const n=marked.size; marked.clear(); await load(true);
+  toast(`Bucket “${name}” created with ${n} session${n>1?"s":""}`);
+}
+async function addToBucket(){
+  const id=$("badd")?.value; if(!id)return;
+  await api("/api/bucket",{op:"add",id,ids:markedIds()});
+  const n=marked.size; marked.clear(); await load(true); toast(`Added ${n} to the bucket`);
+}
+async function removeFromBuckets(){
+  for(const b of BK)await api("/api/bucket",{op:"remove",id:b.id,ids:markedIds()});
+  const n=marked.size; marked.clear(); await load(true); toast(`Removed ${n} from buckets`);
+}
+async function removeFrom(bid,sid){
+  menu=null; await api("/api/bucket",{op:"remove",id:bid,ids:[sid]});
+  await load(true); toast("Removed from the bucket",async()=>{
+    await api("/api/bucket",{op:"add",id:bid,ids:[sid]});await load(true)});
+}
+async function renameBucket(id,name){await api("/api/bucket",{op:"rename",id,name});load(true)}
+async function delBucket(id,name){
+  const b=BK.find(x=>x.id===id), keep=b?b.groups.flatMap(g=>[g.head,...g.trail]).map(s=>s.id):[];
+  await api("/api/bucket",{op:"delete",id}); await load(true);
+  toast(`Bucket “${name}” deleted — its sessions are back in the list`,async()=>{
+    await api("/api/bucket",{op:"create",name,ids:keep});await load(true);toast("Bucket restored")});
+}
+
+/* ---------------- keyboard ---------------- */
+$("q").addEventListener("input",()=>{sel=-1;render()});
+$("q").addEventListener("keydown",e=>{
+  if(e.key==="Escape"){$("q").value="";$("q").blur();render()}
+  if(e.key==="Enter"||e.key==="ArrowDown"){$("q").blur();sel=0;paint();e.preventDefault()}});
+addEventListener("click",()=>{if(menu){menu=null;render()}});
+addEventListener("keydown",e=>{
+  if(e.target.tagName==="INPUT"||e.target.tagName==="SELECT")return;
+  const g=cur();
+  if(e.key==="/"){e.preventDefault();$("q").focus();return}
+  if(e.key==="j"||e.key==="ArrowDown"){e.preventDefault();move(1)}
+  else if(e.key==="k"||e.key==="ArrowUp"){e.preventDefault();move(-1)}
+  else if(e.key==="Escape"){
+    if(menu){menu=null;render()}
+    else if(picking){cancelPick()}
+    else if(marked.size){clearMarks()}
+    else{sel=-1;paint()}}
+  else if(e.key==="u"&&undo){doUndo()}
+  else if(!g){return}
+  else if(e.key==="Enter"){picking?link(picking,g.head.id):go(g.head.id)}
+  else if(e.key==="l"){startLink(g.head.id)}
+  else if(e.key==="d"){done(g.root,!g.done)}
+  else if(e.key==="p"){doPeek(g.head.id)}
+  else if(e.key==="t"){openTranscript(g.head.id)}
+  else if(e.key==="r"){startEdit(g.head.id)}
+  else if(e.key==="e"&&g.depth>1){fold2(g.root)}
+  else if(e.key==="x"||e.key===" "){e.preventDefault();toggleMark(g.head.id)}});
+
+loadPrefs(); load(true); setInterval(load,6000);
+</script>
+"""
+
+TPAGE = r"""<!doctype html>
+<meta charset="utf-8"><title>Transcript</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<style>
+:root{--bg:#f5f4f1;--card:#fff;--fg:#17171a;--dim:#5e5d57;--faint:#8c8a82;--line:#e6e3dc;
+  --sel:#fdfbf8;--accent:#c2410c;--live:#1e8a44;--code:#f3f1ec;
+  --sh:0 1px 2px #16161a08,0 1px 3px #16161a06}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);
+  font:15.5px/1.62 ui-sans-serif,-apple-system,"SF Pro Text",system-ui,sans-serif;
+  -webkit-font-smoothing:antialiased}
+.wrap{max-width:800px;margin:0 auto;padding:0 24px}
+a{color:var(--accent)}
+header{position:sticky;top:0;z-index:10;background:#f5f4f1f2;backdrop-filter:blur(8px);
+  border-bottom:1px solid var(--line)}
+.hrow{display:flex;gap:12px;align-items:center;min-height:68px;padding:12px 0}
+.back{flex:0 0 auto;text-decoration:none;color:var(--dim);font-size:14px;border:1px solid var(--line);
+  background:var(--card);border-radius:9px;padding:7px 11px;box-shadow:var(--sh)}
+.back:hover{color:var(--fg);border-color:#cfcbc2}
+.hmid{flex:1;min-width:0}
+h1{margin:0;font-size:16px;font-weight:650;letter-spacing:-.012em;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.meta{display:flex;gap:7px;align-items:center;margin-top:3px;font-size:13px;color:var(--faint)}
+.badge{border:1px solid var(--line);background:var(--card);border-radius:7px;padding:1px 8px;
+  font-size:12.5px;font-weight:550;color:var(--dim)}
+.meta .sep{color:#c9c6bd}
+.meta .live{color:var(--live);font-weight:600}
+button.go{background:var(--accent);border:1px solid var(--accent);color:#fff;font-weight:550;
+  border-radius:9px;padding:8px 14px;font:inherit;font-size:14px;cursor:pointer;flex:0 0 auto}
+button.go:hover{background:#a8380a}
+main{padding:26px 0 120px}
+.note{background:var(--card);border:1px solid var(--line);border-radius:11px;padding:12px 15px;
+  color:var(--faint);font-size:13.5px;margin-bottom:20px}
+.msg{margin-bottom:22px}
+.who{font-size:11.5px;font-weight:700;letter-spacing:.07em;text-transform:uppercase;
+  color:var(--faint);display:flex;gap:8px;align-items:baseline;margin-bottom:5px}
+.msg.you .who{color:var(--accent)}
+.who .t{font-weight:500;letter-spacing:0;text-transform:none;font-size:12px}
+.body{white-space:pre-wrap;overflow-wrap:anywhere}
+.msg.you .body{background:var(--card);border:1px solid var(--line);border-radius:12px;
+  padding:13px 16px;box-shadow:var(--sh)}
+.msg.claude .body{color:var(--dim)}
+.body code{background:var(--code);border-radius:5px;padding:1px 5px;font-size:.88em;
+  font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.body pre{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;
+  overflow-x:auto;margin:10px 0;white-space:pre}
+.body pre code{background:none;padding:0;font-size:13px;line-height:1.55}
+.body b{color:var(--fg);font-weight:650}
+.tools{font-size:12px;color:var(--faint);margin-bottom:5px}
+.up{position:fixed;right:24px;bottom:24px;background:var(--card);border:1px solid var(--line);
+  border-radius:10px;padding:9px 13px;font:inherit;font-size:13.5px;color:var(--dim);cursor:pointer;
+  box-shadow:var(--sh)}
+.up:hover{color:var(--fg)}
+.loading{color:var(--faint);padding:60px 0;text-align:center}
+</style>
+
+<header><div class="wrap hrow">
+  <a class="back" href="/">&#8592; Sessions</a>
+  <div class="hmid"><h1 id="title">Loading&hellip;</h1><div class="meta" id="meta"></div></div>
+  <button class="go" id="go" hidden>Resume</button>
+</div></header>
+<main class="wrap" id="body"><div class="loading">Reading the log&hellip;</div></main>
+<button class="up" onclick="scrollTo({top:0,behavior:'smooth'})">&#8593; Top</button>
+
+<script>
+const $=i=>document.getElementById(i);
+const esc=s=>(s||"").replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const id=decodeURIComponent(location.pathname.replace(/^\/s\//,""));
+const ago=s=>s<120?"live":s<3600?Math.round(s/60)+"m ago":s<86400?Math.round(s/3600)+"h ago"
+  :s<604800?Math.round(s/86400)+"d ago":Math.round(s/604800)+"w ago";
+
+/* just enough markdown to read by: fences, inline code, bold, bullets */
+function md(t){
+  let out="",last=0,m;
+  const re=/```([a-zA-Z0-9_+.-]*)\n?([\s\S]*?)```/g;
+  while((m=re.exec(t))){out+=inline(t.slice(last,m.index));
+    out+=`<pre><code>${esc(m[2].replace(/\n$/,""))}</code></pre>`;last=re.lastIndex}
+  return out+inline(t.slice(last));
+}
+function inline(t){
+  return esc(t).replace(/`([^`\n]+)`/g,"<code>$1</code>")
+               .replace(/\*\*([^*\n]+)\*\*/g,"<b>$1</b>")
+               .replace(/^(\s*)[-*]\s+/gm,"$1• ");
+}
+const clock=ts=>{try{return new Date(ts).toLocaleString(undefined,
+  {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"})}catch(e){return ""}};
+
+(async()=>{
+  const r=await fetch("/api/transcript?id="+encodeURIComponent(id));
+  if(!r.ok){$("body").innerHTML='<div class="loading">No such session.</div>';return}
+  const d=await r.json(), s=d.session;
+  document.title=s.title+" — transcript";
+  $("title").textContent=s.title;
+  const who=s.profiles.filter(p=>p!=="default")[0]||"default";
+  $("meta").innerHTML=`<span class="badge">${esc(who)}</span>`
+    +(s.project?`<span>${esc(s.project)}</span>`:"")
+    +(s.branch&&s.branch!=="HEAD"?`<span class="sep">·</span><span>${esc(s.branch)}</span>`:"")
+    +`<span class="sep">·</span><span>${d.messages.length} messages</span>`
+    +`<span class="sep">·</span><span>${d.mb} MB</span>`
+    +(s.span>3600?`<span class="sep">·</span><span>${Math.round(s.span/3600)}h of work</span>`:"")
+    +`<span class="sep">·</span><span class="${s.age<120?"live":""}">${ago(s.age)}</span>`;
+  $("go").hidden=false;
+  $("go").onclick=async()=>{
+    $("go").textContent="Opening…";
+    const x=await(await fetch("/api/open",{method:"POST",body:JSON.stringify({ids:[id]})})).json();
+    $("go").textContent=x.ok?"Opened":"Copy failed";
+    if(!x.ok)navigator.clipboard?.writeText(x.cmd);
+    setTimeout(()=>$("go").textContent="Resume",2200);
+  };
+  $("body").innerHTML=(d.truncated?`<div class="note">Showing the most recent
+      ${d.messages.length} messages of a larger log.</div>`:"")
+    + d.messages.map(m=>`<div class="msg ${m.role}">
+        <div class="who">${m.role==="you"?"You":"Claude"}
+          ${m.ts?`<span class="t">${clock(m.ts)}</span>`:""}</div>
+        ${m.tools?`<div class="tools">⚙ ${m.tools} tool call${m.tools>1?"s":""}</div>`:""}
+        <div class="body">${md(m.text)}</div></div>`).join("");
+  scrollTo(0,document.body.scrollHeight);      // land on where you left off
+})();
+</script>
+"""
+
+def free_port(start=8787):
+    for p in range(start, start + 40):
+        with socket.socket() as s:
+            if s.connect_ex(("127.0.0.1", p)) != 0:
+                return p
+    return start
+
+def check():
+    """Self-test the two bits with real logic in them: cycles and chaining."""
+    par = {"b": "a", "c": "b"}
+    assert descends(par, "c", "a") and descends(par, "b", "a")
+    assert not descends(par, "a", "c"), "a is above c, not below it"
+    sess = {k: {"id": k, "mtime": t, "title": k} for k, t in
+            (("a", 1), ("b", 2), ("c", 3), ("solo", 9))}
+    gs = chains(sess, {"parent": dict(par), "done": {}})
+    assert len(gs) == 2, gs
+    chain = [g for g in gs if g["depth"] == 3][0]
+    assert chain["root"] == "a" and chain["head"]["id"] == "c", chain
+    assert [t["id"] for t in chain["trail"]] == ["a", "b"]
+    assert gs[0]["head"]["id"] == "solo", "newest thread sorts first"
+    # a dangling parent (session deleted) must not orphan its child
+    gs = chains({"c": sess["c"]}, {"parent": {"c": "gone"}, "done": {}})
+    assert len(gs) == 1 and gs[0]["root"] == "c"
+    found = scan()
+    print("ok - %d sessions readable, chain logic sound" % len(found))
+
+def main():
+    global REDACT
+    args = sys.argv[1:]
+    if "check" in args:
+        check()
+        return
+    REDACT = "--redact" in args
+    if "--json" in args:
+        sessions = scan()
+        gs = chains(sessions, state())
+        print(json.dumps(redact(gs) if REDACT else gs, indent=2))
+        return
+    port = free_port(int(next((a.split("=")[1] for a in args if a.startswith("--port=")), 8787)))
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    url = "http://127.0.0.1:%d/" % port
+    print("cca-dash -> %s   (ctrl-c to stop)" % url)
+    if "--no-open" not in args:
+        threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("")
+
+if __name__ == "__main__":
+    main()
