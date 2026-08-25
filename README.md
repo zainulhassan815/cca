@@ -125,7 +125,9 @@ cca-dash check           # self-test
 - **Read the whole transcript** in its own page (`t`) — the conversation, prose only,
   with code blocks intact and tool calls counted rather than replayed. This is where
   the handoff you asked Claude to write actually lives; opening it here costs no
-  window and does not touch the session.
+  window and does not touch the session. A rail of just your prompts navigates a long
+  one, and every message has a **Copy**, so a handoff goes straight into the next
+  session.
 - **Rename** anything (`r`). Claude's auto-title is written early and often ages badly;
   yours wins, and blanking it restores Claude's.
 - **Weight.** Sessions past ~2.5 MB carry a size chip — a rough proxy for how close
@@ -137,15 +139,20 @@ cca-dash check           # self-test
 - **Resume in one click.** Opens a new terminal window running
   `cca <profile> --resume <id>` in that session's own directory — the two things that
   go wrong when you do it by hand. Falls back to copying the command, and warns before
-  opening a second window onto a session that is live right now.
+  opening a second window onto a session that is already open — sessions get an **open**
+  badge when a `claude` process is running in their directory, which catches the window
+  you left open days ago and forgot.
 - **Chains.** Hit *Continues from…* on the newer session, then *This one* on the older.
   The thread collapses to a single card showing the newest; expanding it lays the
   whole handoff out as a timeline — newest first, each step numbered, each with the
   line it ended on and its own Resume / Transcript / Unlink.
 - **Suggested chains.** Claude Code records no link between a session and the one it
-  was handed off from, so `cca-dash` reads the evidence one leaves: same directory, the
-  new session starting just after the old one stopped, and an opening prompt that
-  echoes the old one's subject. It offers the link; you confirm or dismiss it.
+  was handed off from, so `cca-dash` reads the evidence one leaves: the same checkout,
+  the new session starting just after the old one stopped, and an opening prompt that
+  echoes the old one's subject. Checkout means the git repo, resolved through
+  worktrees — a handoff out of `.worktrees/x` into the main tree is one thread of work
+  and matching on directory alone would never see it. It offers the link; you confirm
+  or dismiss it.
 - **Buckets.** Select sessions (checkbox, or `x`) and group them under a name —
   *Monday morning*, *the payments bug*. A bucket pins to the top with **Resume all**,
   which opens every session in it, each in its own window at its own directory. A
