@@ -6,8 +6,11 @@ on localhost.  Nothing leaves the machine; the only file written is its own
 state file: your buckets, the chains you drew, your own titles, what is done.
 
     cca-dash                 open the dashboard
+    cca-dash --port=8787     serve on a specific port (the default walks up if busy)
+    cca-dash --no-open       serve without opening a browser
     cca-dash --json          dump the scan to stdout
     cca-dash --redact        blank prompts and paths (screenshots/demos)
+    cca-dash check           self-test
 """
 
 import collections, http.server, json, os, re, shlex, socket, subprocess, sys, threading, time, webbrowser
@@ -497,13 +500,49 @@ def suggest(groups, s):
             out[b["id"]] = best
     return out
 
-def redact(groups):
-    for i, g in enumerate(groups):
+LOREM = ("Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod "
+         "tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, "
+         "quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo. ")
+
+def lorem(like=""):
+    """Filler roughly the length of what it replaces, so layout still looks real."""
+    n = max(40, min(len(like), 600))
+    return (LOREM * (n // len(LOREM) + 1))[:n].rstrip() + "."
+
+def public(groups):
+    """Strip fields the browser has no use for.
+
+    The log's absolute path is one: every endpoint addresses a session by id,
+    so shipping the path only leaks a home directory into the page."""
+    for g in groups:
         for sess in [g["head"]] + g["trail"]:
-            sess["prompt"] = "Lorem ipsum dolor sit amet, consectetur adipiscing elit."
-            sess["cwd"] = "/Users/dev/projects/" + (sess["project"] or "demo")
-            if not sess["titled"]:
-                sess["title"] = "Session " + sess["id"][:8]
+            sess.pop("path", None)
+    return groups
+
+def redact_session(sess):
+    """Blank everything that came out of a real session log.
+
+    Every text field a session carries has to be listed here, so the invariant
+    is tested in check(): no real path and no real prompt survives."""
+    for field in ("prompt", "reply", "first"):
+        if sess.get(field):
+            sess[field] = lorem(sess[field])
+    # a session run from $HOME has the account name as its project, and the
+    # fake path is built from the project, so scrub that before reusing it
+    user = os.path.basename(str(HOME))
+    proj = sess.get("project") or "demo"
+    if user and (proj == user or user in proj):
+        proj = "home"
+    sess["project"] = proj
+    sess["cwd"] = sess["repo"] = "/Users/dev/projects/" + proj
+    if not sess.get("titled"):
+        sess["title"] = "Session " + sess["id"][:8]
+    return sess
+
+def redact(groups):
+    for g in groups:
+        for sess in [g["head"]] + g["trail"]:
+            redact_session(sess)
     return groups
 
 # --------------------------------------------------------------- launching -
@@ -590,10 +629,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except OSError:
                 data = {"messages": [], "truncated": False, "mb": 0}
             data["session"] = {k: sess[k] for k in
-                               ("id", "title", "project", "cwd", "branch", "profiles",
-                                "age", "mb", "span", "version")}
+                               ("id", "title", "titled", "project", "cwd", "repo", "branch",
+                                "profiles", "age", "mb", "span", "version")}
             if s["titles"].get(sid):
                 data["session"]["title"] = s["titles"][sid]
+            if REDACT:
+                redact_session(data["session"])
+                for m in data["messages"]:      # keep the shape, drop the content
+                    m["text"] = lorem(m["text"])
             self.send(200, json.dumps(data))
         elif self.path.startswith("/s/"):
             self.send(200, TPAGE, "text/html; charset=utf-8")
@@ -620,7 +663,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             gs = chains(sessions, s)
             if REDACT:
                 gs = redact(gs)
-            buckets, rest = split_buckets(gs, s)
+            buckets, rest = split_buckets(public(gs), s)
             self.send(200, json.dumps({"groups": rest, "buckets": buckets,
                                        "suggest": {} if REDACT else suggest(gs, s),
                                        "profiles": profile_names(sessions)}))
@@ -1616,6 +1659,23 @@ def check():
                         group(old)], empty), "parent must have stopped first"
     assert not suggest([group(sess("new", first="something else entirely", t0=2000)),
                         group(old)], empty), "unrelated subject"
+
+    # --redact exists to make screenshots safe to publish, so assert that
+    # nothing real survives it rather than trusting the field list
+    secret, home = "TOPSECRET-prompt-text", "/Users/realperson/work/thing"
+    raw = {"id": "abcdef12", "title": secret, "titled": False, "prompt": secret,
+           "reply": secret, "first": secret, "cwd": home, "repo": home,
+           "project": "thing", "branch": "main"}
+    out = json.dumps(redact([{"head": dict(raw), "trail": [dict(raw)], "depth": 2}]))
+    assert secret not in out, "redact leaked session text"
+    assert "realperson" not in out, "redact leaked a real path"
+    assert "thing" in out, "redact should keep the harmless project name"
+    me = os.path.basename(str(HOME))
+    home_run = dict(raw, project=me, cwd=str(HOME), repo=str(HOME))
+    out = json.dumps(redact([{"head": home_run, "trail": [], "depth": 1}]))
+    assert me not in out, "a session run from $HOME must not leak the account name"
+    withpath = [{"head": dict(raw, path="/Users/realperson/x.jsonl"), "trail": [], "depth": 1}]
+    assert "path" not in json.dumps(public(withpath)), "the log path must not reach the browser"
 
     found = scan()
     print("ok - %d sessions readable, parsing and matching sound" % len(found))

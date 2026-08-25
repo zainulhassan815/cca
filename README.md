@@ -108,10 +108,16 @@ dashboard on localhost.
 
 ```sh
 cca-dash                 # scan, serve, open the browser
-cca-dash --redact        # blank prompts and paths, for screenshots
+cca-dash --port=8787     # a specific port (the default walks up if one is busy)
+cca-dash --no-open       # serve without opening a browser
+cca-dash --redact        # replace every prompt, reply and path with filler
 cca-dash --json          # the same scan on stdout, build your own view
 cca-dash check           # self-test
 ```
+
+`--redact` is for screenshots and demos: titles you did not write, prompts, replies,
+transcripts and paths are all replaced with filler of about the same length, so the
+layout still looks real. `check` asserts that nothing real survives it.
 
 **Seeing what a session is**
 
@@ -171,7 +177,9 @@ cca-dash check           # self-test
 It works without `cca` — a plain `~/.claude` install gets everything but the profile
 grouping.
 
-It binds `127.0.0.1` only, and never writes to Claude Code's files. The one file it
+It binds `127.0.0.1` only, never writes to Claude Code's files, and does not hand the
+browser anything it has no use for — sessions are addressed by id, so the log's path
+never reaches the page. The one file it
 writes is its own `dashboard.json`: your buckets, the chains you drew, the titles you
 wrote, and what you marked done.
 
