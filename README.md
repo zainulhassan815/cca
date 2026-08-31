@@ -56,41 +56,42 @@ cca-dash)` — your profiles in `~/.claude-profiles` are left alone.
 
 ### Windows
 
-`cca` is a `/bin/sh` script, so Windows uses `cca.ps1` — the same tool, same commands,
-same layout on disk, written in PowerShell.
-
 ```powershell
-mkdir $HOME\bin -Force
-iwr https://raw.githubusercontent.com/zainulhassan815/cca/main/cca.ps1 -OutFile $HOME\bin\cca.ps1
-Unblock-File $HOME\bin\cca.ps1
-& $HOME\bin\cca.ps1 check
+irm https://raw.githubusercontent.com/zainulhassan815/cca/main/install.ps1 | iex
 ```
 
-`Unblock-File` is not optional: a downloaded file carries the mark of the web, and
-PowerShell's default `RemoteSigned` policy refuses to run an unsigned script that has
-it. If you also see *"running scripts is disabled on this system"*, the policy is
-`Restricted`; allow local scripts for yourself only, once:
+Open a new terminal and `cca` works. That is the whole install.
+
+Or read it first — and you should, it is 78 lines. A file saved to disk *does* carry
+the mark of the web, so this path needs the `Unblock-File` the one-liner avoids:
+
+```powershell
+irm https://raw.githubusercontent.com/zainulhassan815/cca/main/install.ps1 -OutFile install.ps1
+notepad install.ps1
+Unblock-File install.ps1 ; ./install.ps1
+```
+
+It downloads `cca.ps1` to `~\bin`, runs `cca check` and refuses to install if the
+self-test fails, then adds a one-line `cca` function to your PowerShell profile —
+PowerShell will not resolve a bare `cca` to a `.ps1` on `PATH`, so that function is what
+makes the name work. It leaves an existing `cca` of your own alone, and re-running it
+does not duplicate anything. Override the location with `CCA_INSTALL_DIR`.
+
+Piping to `iex` is deliberate: nothing is written to disk, so there is no mark of the
+web and no `Unblock-File` step. If PowerShell says *"running scripts is disabled on
+this system"*, your execution policy is `Restricted` and no local script can run; the
+installer tells you the same one-line fix:
 
 ```powershell
 Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 ```
 
-PowerShell does not resolve a bare `cca` to a `.ps1` on `PATH`, so add a function to
-your profile to type `cca` instead of the full path:
-
-```powershell
-if (!(Test-Path $PROFILE)) { New-Item -ItemType File -Path $PROFILE -Force }
-Add-Content $PROFILE 'function cca { & "$HOME\bin\cca.ps1" @args }'
-```
-
-Open a new terminal, and `cca new work`, `cca work` and the rest read exactly as they
-do below.
-
 Requires PowerShell 7 (`winget install Microsoft.PowerShell`). Windows PowerShell 5.1
-ships with Windows and should work, but is untested. **Update:** re-run the `iwr` and
-`Unblock-File`. **Uninstall:** delete the file and the profile line; your profiles in
-`~\.claude-profiles` are left alone. See [Windows differences](#windows-differences)
-for what changes.
+ships with Windows and should work, but is untested.
+
+**Update:** re-run the one-liner. **Uninstall:** delete `~\bin\cca.ps1` and the `cca`
+line from `$PROFILE`; your profiles in `~\.claude-profiles` are left alone.
+See [Windows differences](#windows-differences) for what changes.
 
 ## Use
 
