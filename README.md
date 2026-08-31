@@ -183,6 +183,36 @@ never reaches the page. The one file it
 writes is its own `dashboard.json`: your buckets, the chains you drew, the titles you
 wrote, and what you marked done.
 
+## Windows
+
+`cca` is `#!/bin/sh`, so Windows gets `cca.ps1` — the same tool, same commands, same
+layout on disk, written in PowerShell.
+
+```powershell
+mkdir $HOME\bin -Force
+iwr https://raw.githubusercontent.com/zainulhassan815/cca/main/cca.ps1 -OutFile $HOME\bin\cca.ps1
+& $HOME\bin\cca.ps1 check
+```
+
+PowerShell does not resolve a bare `cca` to a `.ps1` on `PATH`, so add one line to your
+profile (`notepad $PROFILE`) to type `cca` rather than the full path:
+
+```powershell
+function cca { & "$HOME\bin\cca.ps1" @args }
+```
+
+Two differences from the shell version, both forced by the platform:
+
+- **Sharing uses directory junctions, not symlinks.** A Windows symlink needs Developer
+  Mode or an elevated prompt; a junction needs neither, and `cca` only ever links
+  directories. `doctor` and `detach` understand them the same way.
+- **`cca-dash` is not ported.** It runs on Windows — it is stdlib Python — but Resume
+  cannot open a terminal and the open-window badge cannot see processes, so two of its
+  three good parts are missing. Use it under WSL, or not at all.
+
+Tested against PowerShell 7.4. Windows PowerShell 5.1 ships with Windows and should
+work, but is untested.
+
 ## Extras
 
 Optional, not installed for you — see [`extras/`](extras/):
@@ -197,7 +227,8 @@ Optional, not installed for you — see [`extras/`](extras/):
 - Credentials are keyed by config-dir path. Renaming a profile directory orphans its
   login — make a new profile and log in again instead.
 - `cca` never writes to `~/.claude`. It only ever copies out of it.
-- macOS and Linux. Nothing here touches the keychain directly.
+- macOS and Linux for `cca`/`cca-dash`; Windows via `cca.ps1` (see below). Nothing
+  here touches the keychain directly.
 
 ## License
 
