@@ -60,9 +60,9 @@ cca-dash)` — your profiles in `~/.claude-profiles` are left alone.
 irm https://raw.githubusercontent.com/zainulhassan815/cca/main/install.ps1 | iex
 ```
 
-Open a new terminal and `cca` works. That is the whole install.
+`cca` works immediately, in the terminal you ran that in. That is the whole install.
 
-Or read it first — and you should, it is 78 lines. A file saved to disk *does* carry
+Or read it first — and you should, it is 87 lines. A file saved to disk *does* carry
 the mark of the web, so this path needs the `Unblock-File` the one-liner avoids:
 
 ```powershell
@@ -72,10 +72,14 @@ Unblock-File install.ps1 ; ./install.ps1
 ```
 
 It downloads `cca.ps1` to `~\bin`, runs `cca check` and refuses to install if the
-self-test fails, then adds a one-line `cca` function to your PowerShell profile —
+self-test fails, then defines a one-line `cca` function — in your PowerShell profile for
+future terminals, and in the current session so you do not have to open a new one.
 PowerShell will not resolve a bare `cca` to a `.ps1` on `PATH`, so that function is what
 makes the name work. It leaves an existing `cca` of your own alone, and re-running it
 does not duplicate anything. Override the location with `CCA_INSTALL_DIR`.
+
+Nothing in it calls `exit`, so a failed download costs you a message rather than your
+terminal.
 
 Piping to `iex` is deliberate: nothing is written to disk, so there is no mark of the
 web and no `Unblock-File` step. If PowerShell says *"running scripts is disabled on
