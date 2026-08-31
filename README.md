@@ -22,6 +22,8 @@ $ cca personal        # different terminal, at the same time, as you@gmail.com
 
 ## Install
 
+### macOS and Linux
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/zainulhassan815/cca/main/install.sh | sh
 ```
@@ -51,6 +53,44 @@ present, `tar` otherwise.
 
 **Update:** re-run the same command. **Uninstall:** `rm $(command -v cca) $(command -v
 cca-dash)` — your profiles in `~/.claude-profiles` are left alone.
+
+### Windows
+
+`cca` is a `/bin/sh` script, so Windows uses `cca.ps1` — the same tool, same commands,
+same layout on disk, written in PowerShell.
+
+```powershell
+mkdir $HOME\bin -Force
+iwr https://raw.githubusercontent.com/zainulhassan815/cca/main/cca.ps1 -OutFile $HOME\bin\cca.ps1
+Unblock-File $HOME\bin\cca.ps1
+& $HOME\bin\cca.ps1 check
+```
+
+`Unblock-File` is not optional: a downloaded file carries the mark of the web, and
+PowerShell's default `RemoteSigned` policy refuses to run an unsigned script that has
+it. If you also see *"running scripts is disabled on this system"*, the policy is
+`Restricted`; allow local scripts for yourself only, once:
+
+```powershell
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+```
+
+PowerShell does not resolve a bare `cca` to a `.ps1` on `PATH`, so add a function to
+your profile to type `cca` instead of the full path:
+
+```powershell
+if (!(Test-Path $PROFILE)) { New-Item -ItemType File -Path $PROFILE -Force }
+Add-Content $PROFILE 'function cca { & "$HOME\bin\cca.ps1" @args }'
+```
+
+Open a new terminal, and `cca new work`, `cca work` and the rest read exactly as they
+do below.
+
+Requires PowerShell 7 (`winget install Microsoft.PowerShell`). Windows PowerShell 5.1
+ships with Windows and should work, but is untested. **Update:** re-run the `iwr` and
+`Unblock-File`. **Uninstall:** delete the file and the profile line; your profiles in
+`~\.claude-profiles` are left alone. See [Windows differences](#windows-differences)
+for what changes.
 
 ## Use
 
@@ -183,25 +223,10 @@ never reaches the page. The one file it
 writes is its own `dashboard.json`: your buckets, the chains you drew, the titles you
 wrote, and what you marked done.
 
-## Windows
+## Windows differences
 
-`cca` is `#!/bin/sh`, so Windows gets `cca.ps1` — the same tool, same commands, same
-layout on disk, written in PowerShell.
-
-```powershell
-mkdir $HOME\bin -Force
-iwr https://raw.githubusercontent.com/zainulhassan815/cca/main/cca.ps1 -OutFile $HOME\bin\cca.ps1
-& $HOME\bin\cca.ps1 check
-```
-
-PowerShell does not resolve a bare `cca` to a `.ps1` on `PATH`, so add one line to your
-profile (`notepad $PROFILE`) to type `cca` rather than the full path:
-
-```powershell
-function cca { & "$HOME\bin\cca.ps1" @args }
-```
-
-Two differences from the shell version, both forced by the platform:
+Installing is under [Install](#windows). Two things differ from the shell version, both
+forced by the platform:
 
 - **Sharing uses directory junctions, not symlinks.** A Windows symlink needs Developer
   Mode or an elevated prompt; a junction needs neither, and `cca` only ever links
@@ -210,8 +235,11 @@ Two differences from the shell version, both forced by the platform:
   cannot open a terminal and the open-window badge cannot see processes, so two of its
   three good parts are missing. Use it under WSL, or not at all.
 
-Tested against PowerShell 7.4. Windows PowerShell 5.1 ships with Windows and should
-work, but is untested.
+Everything else is identical: `new`, `ls`, `add`, `link`, `sync`, `share`, `doctor`,
+`detach`, `unlink`, `rm`, and launching a profile all behave the same and write the
+same files, so a `~/.claude-profiles` tree is readable by either version.
+
+Tested against PowerShell 7.4.6.
 
 ## Extras
 
@@ -227,8 +255,8 @@ Optional, not installed for you — see [`extras/`](extras/):
 - Credentials are keyed by config-dir path. Renaming a profile directory orphans its
   login — make a new profile and log in again instead.
 - `cca` never writes to `~/.claude`. It only ever copies out of it.
-- macOS and Linux for `cca`/`cca-dash`; Windows via `cca.ps1` (see below). Nothing
-  here touches the keychain directly.
+- macOS and Linux for `cca` and `cca-dash`; Windows via
+  [`cca.ps1`](#windows-differences). Nothing here touches the keychain directly.
 
 ## License
 
