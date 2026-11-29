@@ -6,6 +6,7 @@ set -e
 VERSION=0.1.0
 root="${CCA_HOME:-$HOME/.claude-profiles}"
 default_cfg="${CLAUDE_DEFAULT_CONFIG:-$HOME/.claude}"
+self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 
 die() { echo "cca: $1" >&2; exit "${2:-1}"; }
 
@@ -88,6 +89,37 @@ sync_group() {  # $@ = profile names that share everything
 }
 
 resolve() { if a=$(cd "$1" 2>/dev/null && pwd); then slug "$a"; else printf '%s' "$1"; fi; }
+
+# --- directory rules ($root/rules): "<dir> <profile> [profile...]", "*" is the fallback.
+# Longest matching dir wins; the first profile listed on it is the one used.
+here() {  # the directory a rule is matched against: a git worktree counts as its main repo
+  g=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) &&
+    [ "${g##*/}" = .git ] && { printf '%s' "${g%/.git}"; return; }
+  pwd -P
+}
+rule_awk='BEGIN { bl = -1 }
+function len(p) {  # length of rule dir p if it covers d, 0 for "*", -1 otherwise
+  sub(/^~/, h, p); sub(/\/$/, "", p)
+  if (p == "*") return 0
+  return (d == p || index(d, p "/") == 1) ? length(p) : -1 }'
+pick() {  # $1=dir — profile its best rule names first
+  [ -f "$root/rules" ] || return 0
+  awk -v d="$1" -v h="$HOME" "$rule_awk"'
+    !/^[ \t]*(#|$)/ { n = len($1); if (n > bl) { bl = n; best = $2 } }
+    END { print best }' "$root/rules"
+}
+
+# Orca steps its own `claude` wrapper aside when the user defines one, and only hooks
+# config dirs it set up itself — so pass on its status hooks (and image mode) here.
+orca_env() {  # $1=config dir about to be used
+  [ "${ORCA_IMAGE_PROTOCOL:-}" = kitty ] && [ -z "${CLAUDE_CODE_FORCE_TERMINAL_IMAGES+x}" ] &&
+    export CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1
+  p="${ORCA_CLAUDE_HOOK_PLUGIN_DIR:-}"
+  [ -n "$p" ] && [ -f "$p/hooks/hooks.json" ] || return 0
+  grep -qsE '\.orca.{1,2}agent-hooks' "$1/settings.json" && return 0   # already has them
+  case ":${CLAUDE_CODE_PLUGIN_DIRS:-}:" in *":$p:"*) return 0 ;; esac
+  export CLAUDE_CODE_PLUGIN_DIRS="${CLAUDE_CODE_PLUGIN_DIRS:+$CLAUDE_CODE_PLUGIN_DIRS:}$p"
+}
 
 case "${1:-ls}" in
   ls)
@@ -174,6 +206,32 @@ case "${1:-ls}" in
     rm -f "$d/.cca-shared"
     echo "detached $2 — $n entries are now private copies" ;;
 
+  auto)  # cca auto [claude args] — the profile $root/rules gives this directory
+    shift
+    # an explicit CLAUDE_CONFIG_DIR wins — but not one Orca injected for its own accounts
+    if [ -n "${CLAUDE_CONFIG_DIR:-}" ] && [ "$CLAUDE_CONFIG_DIR" != "${ORCA_CLAUDE_INJECTED_CONFIG_DIR:-}" ]; then
+      orca_env "$CLAUDE_CONFIG_DIR"; exec claude "$@"
+    fi
+    p=$(pick "$(here)")
+    [ -n "$p" ] || die "no rule for $(here) — add one to $root/rules (or a '*' line)"
+    exec "$self" "$p" "$@" ;;
+
+  use)  # cca use <profile> — make it the one used by the rule covering this directory
+    [ -n "$2" ] || die "usage: cca use <profile>" 2
+    f="$root/rules"; [ -f "$f" ] || die "no rules file at $f"
+    tmp=$(mktemp)
+    if awk -v d="$(here)" -v h="$HOME" -v want="$2" "$rule_awk"'
+      NR == FNR { if ($0 !~ /^[ \t]*(#|$)/) { n = len($1); if (n > bl) { bl = n; ln = FNR } } next }
+      FNR == ln { out = $1 " " want; ok = 0
+                  for (i = 2; i <= NF; i++) if ($i == want) ok = 1; else out = out " " $i
+                  if (!ok) exit 3
+                  print out; next }
+      { print }' "$f" "$f" > "$tmp"; then
+      mv "$tmp" "$f"; echo "$(here) -> $2"
+    else
+      rm -f "$tmp"; die "$2 is not listed on the rule for $(here) — edit $f"
+    fi ;;
+
   doctor)
     rc=0
     for p in ${2:-$(profiles)}; do
@@ -192,6 +250,21 @@ case "${1:-ls}" in
     copy_into "$t/src" "$t/dst"
     [ -f "$t/dst/sub/f.jsonl" ] || die "copy_into did not copy contents"
     [ ! -d "$t/dst/src" ] || die "copy_into nested instead of merging"
+    # rules: longest dir wins, "*" falls back, a/b does not cover a/bc
+    t=$(cd "$t" && pwd -P); mkdir -p "$t/a/b/c" "$t/a/bc"
+    printf '%s\n' '# note' "$t/a  pa" "$t/a/b/  pb pc" '*  pd' > "$t/rules"
+    root="$t"
+    [ "$(pick "$t/a/b/c")" = pb ] || die "longest rule should win"
+    [ "$(pick "$t/a/bc")" = pa ] || die "rule matched a sibling dir by prefix"
+    [ "$(pick /elsewhere)" = pd ] || die "'*' fallback"
+    (cd "$t/a/b/c" && CCA_HOME="$t" "$self" use pc >/dev/null) || die "use failed"
+    [ "$(pick "$t/a/b")" = pc ] || die "use did not make pc the default"
+    (cd "$t/a/b" && CCA_HOME="$t" "$self" use nope >/dev/null 2>&1) && die "use accepted an unlisted profile"
+    [ "$(pick "$t/a/b")" = pc ] || die "a refused use changed the rules"
+    # a git worktree (how Orca checks out tasks) resolves to its main repo
+    git init -q "$t/repo" && git -C "$t/repo" -c user.email=x@y -c user.name=x commit -q --allow-empty -m i
+    git -C "$t/repo" worktree add -q "$t/wt" 2>/dev/null
+    [ "$(cd "$t/wt" && here)" = "$t/repo" ] || die "worktree did not resolve to its repo"
     rm -rf "$t"; echo ok ;;
 
   -v|--version) echo "cca $VERSION" ;;
@@ -201,6 +274,8 @@ cca — run Claude Code under named account profiles
 
   cca                             list profiles, accounts, session counts
   cca <profile> [claude args...]  launch Claude Code on that profile
+  cca auto [claude args...]       launch the profile ~/.claude-profiles/rules gives this dir
+  cca use <profile>               switch which profile that rule uses
   cca new <profile>               create one (then log in inside it)
   cca rm <profile> [--force]      delete one (refuses if it holds sessions)
   cca add <profile> <dir|slug|--all>   import history from ~/.claude
@@ -222,5 +297,6 @@ USAGE
     name="$1"; shift
     check_links "$d" || exit 1
     echo "claude · profile=$name · account=$(acct "$d")" >&2
+    orca_env "$d"
     CLAUDE_CONFIG_DIR="$d" exec claude "$@" ;;
 esac
