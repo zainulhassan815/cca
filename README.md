@@ -113,6 +113,54 @@ cca add work ~/Code/some-project    # one project's sessions
 cca add work --all                  # everything
 ```
 
+## Picking the account by directory
+
+Typing the profile name every time is how the wrong account gets billed. Write down
+once which directories belong to which profile, in `~/.claude-profiles/rules`:
+
+```
+# <directory>        <profile> [another profile...]
+~/Code/client        work
+~/Code/client-b      work work-alt
+*                    personal
+```
+
+`cca auto` launches whatever the rules give the current directory. The longest matching
+directory wins; `*` catches everything else. A git worktree is matched as its main
+repo, so a task checked out somewhere else entirely — the way Orca, `claude --worktree`
+or any worktree manager lays them out — still lands on the right account.
+
+When a line lists more than one profile, the first is used. Switch it from anywhere
+inside that directory, and it stays switched until you switch back:
+
+```sh
+cca use work-alt                    # claude here now runs as work-alt
+cca use work                        # and back
+```
+
+Two ways to make this the default:
+
+- **Your shell:** `claude() { cca auto "$@"; }` in `~/.zshrc` or `~/.bashrc`. Bare
+  `claude` now picks the account; `cca <profile>` still forces one, and
+  `command claude` still runs Claude with no profile.
+- **Tools that launch Claude themselves** (an IDE, Orca's chat tabs): point their
+  Claude command at a two-line script —
+
+  ```sh
+  #!/bin/sh
+  exec "$HOME/bin/cca" auto "$@"
+  ```
+
+A `CLAUDE_CONFIG_DIR` already in the environment wins over the rules, so a shell
+inside a profile stays on it. Agent-team teammates inherit the lead's profile.
+
+**Orca:** Orca switches its own `claude` wrapper off when you define one, and with it
+the hooks that drive its tab status. `cca` passes those on (the plugin Orca names in
+`ORCA_CLAUDE_HOOK_PLUGIN_DIR`), so status keeps working. Leave Orca's own account
+picker unselected; `cca auto` ignores a config dir Orca injected for it. Orca's
+*Claude Agent Teams* launcher (`orca claude-teams`) starts Claude by itself and is not
+routed — Claude's own teams with `teammateMode: tmux` are.
+
 ## Sharing history between two accounts
 
 Two accounts, one body of work — two logins for the same job, say. Put the project
@@ -243,6 +291,7 @@ forced by the platform:
 Everything else is identical: `new`, `ls`, `add`, `link`, `sync`, `share`, `doctor`,
 `detach`, `unlink`, `rm`, and launching a profile all behave the same and write the
 same files, so a `~/.claude-profiles` tree is readable by either version.
+`auto` and `use` (directory rules) are not ported yet.
 
 Tested against PowerShell 7.4.6.
 
